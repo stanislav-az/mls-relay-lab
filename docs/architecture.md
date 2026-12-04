@@ -1,0 +1,80 @@
+# MLS Relay Lab architecture
+
+**Status** · Proposed. The Rust server and TypeScript visualization are starter projects.
+
+MLS Relay Lab is a local MLS Delivery Service simulator with a visual debugger. Three scripted actors, Alice, Bob, and Charlie, use real OpenMLS groups and messages. The demo shows how a relay chooses between competing Commits, how each actor catches up independently, and what survives a relay restart. The main view shows a protocol timeline, each actor's local epoch, and delivery attempts.
+
+The first release runs one group per scenario with one device per actor. It covers group creation, Add, Remove, self-update, and encrypted application messages. Membership proposals are included inline in their Commits. The topology labels Relay A, B, and C represent logical actor links to one ordering service. Matrix homeservers, Matrix room state resolution, MIMI interoperability, and coordination across relay replicas are outside this release.
+
+## Components and trust boundary
+
+```mermaid
+flowchart LR
+    Browser["TypeScript debugger"] <-->|"commands and trace"| API["Axum API and scenario driver"]
+    API --> Actors["Alice, Bob, Charlie · OpenMLS"]
+    API --> Faults["Deterministic link scheduler"]
+    Actors -->|"opaque MLS messages and routing metadata"| Relay["Delivery Service"]
+    Relay -->|"scheduled deliveries"| Faults
+    Faults <-->|"attempts and acknowledgments"| Actors
+    Faults -->|"received acknowledgments"| Relay
+    Relay --> SQL[("Relay SQLite")]
+    Actors --> Local[("Actor-local MLS storage")]
+```
+
+| Component | Responsibility |
+| --- | --- |
+| Scenario driver | Owns scripted inputs and logical time. Registers fixture identities, invokes actors, and schedules controlled faults. |
+| MLS actors | Own signing keys, KeyPackage private material, group state, staged Commits, and plaintext. Validate fixture credential bindings and use OpenMLS for message processing. Serialize state mutations per actor and group. |
+| Delivery Service | Accepts envelopes, arbitrates Commits, maintains routing membership, and durably queues deliveries. Accepts bytes and explicit routing metadata from the fixture actors. |
+| Link scheduler | Delays, drops, duplicates, or reorders delivery attempts and acknowledgments for selected logical links. Uses a scripted order or a seed and stable tie-breakers. |
+| Browser | Drives scenarios and renders sanitized snapshots and trace events. Reads actor outcomes such as decryption success and relay outcomes such as admission and retry. |
+
+Use one local Rust process with Tokio and Axum. Actor and relay code have separate interfaces and storage. This is a trusted fixture harness with a logical boundary inside a shared process. Bind the control API to loopback. Keep group secrets, private credentials, plaintext, raw MLS payloads, and epoch authenticators out of browser responses and logs. Routing metadata such as actor IDs, group IDs, epochs, message kinds, and sizes is visible to the relay. The fixture trace can report whether active actors agree on their MLS epoch authenticator, using a boolean comparison inside the harness.
+
+## Ordering and delivery
+
+Three values describe different parts of the system.
+
+| Value | Meaning |
+| --- | --- |
+| MLS epoch | Each actor's cryptographic group version, advanced locally by applying the winning Commit or joining through its Welcome. |
+| Relay epoch and group sequence | The relay's projected epoch and the sequence of accepted envelopes within a group. The projection advances when the relay admits a Commit. |
+| Inbox position | A contiguous queue position assigned per recipient and group, covering only messages intended for that recipient. |
+
+The relay accepts the first eligible Commit for a group and base epoch whose transaction commits successfully. In that transaction, check the sender's routing membership and expected epoch, append the envelope, advance the routing projection, persist the submission outcome, and queue every recipient delivery. A uniqueness constraint on the accepted Commit's group and base epoch backs up the transaction. A successful response means durable admission. Each recipient's OpenMLS instance still decides whether it can authenticate and apply the message. An unexpected rejected winning Commit stops the scenario with an explicit error. The lab assumes valid fixture-generated input and has no reconciliation protocol for a poisoned epoch. [RFC 9750 §§5.2–5.3](https://www.rfc-editor.org/rfc/rfc9750.html#section-5.2)
+
+- **Add** · The existing roster, including the sender, receives the Commit. The joining actor receives only the matching Welcome. That Welcome is queued in the same transaction as the winning Commit and precedes any later delivery to the new member. The signing actor builds it using the joiner's public KeyPackage. The joiner verifies the expected identity and resulting group through OpenMLS and fixture policy. The harness hands each KeyPackage to at most one join attempt, including a losing attempt, and generates a fresh one for a retry.
+- **Remove** · The pre-Commit roster, including the removed actor and the sender, receives the Commit. The removed actor processes the removal through OpenMLS and retires its group state. The updated roster receives subsequent applications. Already-queued deliveries retain their original recipients. A test fixture can present post-removal ciphertext to the removed actor directly to verify denial independently of routing.
+- **Application data** · The sender encrypts against its applied epoch. The relay accepts current-epoch envelopes from the projected roster and queues them for the other current members. A stale sender catches up before preparing fresh ciphertext. The lab's route order puts older accepted application deliveries before later Commits for a recipient. Application admission alone leaves both epochs unchanged.
+
+The committer stages a candidate locally and merges it only on processing its own accepted Commit from the ordered inbox. If another Commit wins, the losing actor discards its pending candidate before applying the winner. It may retry the intent at the new epoch with a new submission ID and newly produced bytes once the intent is checked against the new membership. A timed-out submission has an unknown outcome. Retry the original submission unchanged before abandoning candidate state. [RFC 9420 §14](https://www.rfc-editor.org/rfc/rfc9420.html#section-14) · [OpenMLS Book](https://book.openmls.tech/)
+
+To tolerate reordered arrivals, actors apply only the next inbox position. An ahead-of-cursor attempt is reported as blocked and retried after earlier positions become available. An actor persists its OpenMLS mutation and applied inbox position in one local transaction before acknowledging. Repeated deliveries at already-applied positions are acknowledged again without running OpenMLS a second time. An acknowledgment reports the actor's highest contiguous applied position. The relay advances its acknowledged prefix only for a valid position in that recipient's inbox, and ignores older acknowledgments. Actor progress and relay acknowledgments can temporarily differ when an acknowledgment is lost. No recipient's offline state blocks the relay from accepting work or other recipients from catching up.
+
+## Persistence and recovery
+
+SQLite is the first durable store. The relay needs group projections, immutable accepted envelopes, terminal submission outcomes, recipient inbox rows, and trace events. Treat pending inbox rows as the durable outbox. Write admission events in the same transaction as their state change and publish them after commit. On restart, resume unacknowledged inbox rows from SQLite. A crash before commit exposes none of the proposed writes. A crash after commit and before response or delivery leaves the original outcome and deliveries available. Keep trace history for the lifetime of a lab run.
+
+A submission ID is scoped to the group and sender. Look up a prior outcome before evaluating the current epoch. Identical retries return that outcome and allocate no new deliveries. An existing ID presented with a different epoch, target, or payload returns an idempotency conflict. Persist both accepted and terminal stale outcomes. Retry transient storage failures with the same submission ID.
+
+Relay restart and full process restart are distinct test cases. The MVP's restart fault closes and reopens the relay store and dispatcher while the harness retains actor and scheduler state. Recipient mutation and applied-position storage still share an actor-owned transaction so an acknowledgment can be retried safely. Persisting scenario control state and restarting the entire process are follow-ups. See [ADR 0001](decisions/0001-single-ordering-authority.md) for the concurrency and crash boundaries.
+
+## Debugger interface
+
+Use typed JSON over HTTP for control and snapshots, with WebSocket notifications for live updates. Start with the existing TypeScript package and add a UI framework only when the debugger warrants it.
+
+| Endpoint | Contract |
+| --- | --- |
+| `POST /runs` | Create a fresh run from a named scenario and return its ID. |
+| `POST /runs/{runId}/commands` | Apply an allowed scenario command such as step, pause a link, or resume a link. Return the command outcome. |
+| `GET /runs/{runId}` | Return actor and relay state, link states, and a trace cursor from a consistent snapshot. |
+| `GET /runs/{runId}/events?after={eventId}` | Read a bounded page of durable trace events in ascending event-ID order. |
+| `GET /runs/{runId}/live` | Upgrade to a WebSocket that signals new trace events. Reconnect and catch up using the HTTP cursor. |
+
+Trace events include a per-run event ID, logical tick, event kind, and relevant group sequence, submission ID, actor, inbox position, and epoch values. The event ID orders observations, while the inbox position orders MLS processing for one recipient. The timeline distinguishes prepared, admitted, stale, attempted, blocked, applied, duplicate, and acknowledged events. On reconnect, open the live socket before fetching historical events, then fetch again on a notification or observed gap. The browser tracks its last rendered event ID and treats the durable event feed as authoritative.
+
+## Matrix connection
+
+A Matrix integration would have to bind account and device identities to MLS credentials, map room authorization to membership operations, and define where Commit arbitration lives across homeservers. Matrix room events form a DAG with a partial order. The lab's group sequence is a local Delivery Service policy. The logical links illustrate independent availability and retries without implementing a federation protocol. [Matrix Server-Server API](https://spec.matrix.org/latest/server-server-api/#pdus)
+
+See the [implementation plan](implementation-plan.md) for milestones and acceptance scenarios.
