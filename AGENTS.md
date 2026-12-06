@@ -26,6 +26,34 @@ Use Rust’s built-in `#[test]` support for new behavior. Put unit tests near th
 
 Use short, imperative commit subjects that identify the change. Changes spanning both components can be reviewed in one pull request. Summarize what changed and why, list the checks you ran, and link related issues when applicable. Include screenshots for visible changes.
 
-## Current state
+## Workflow
 
 - If `node`/`yarn` are missing from `PATH`, the environment has no working JS toolchain; don't work around it by creating `node_modules` or switching package managers.
+
+- Read docs/architecture.md before making architectural changes.
+
+- Inspect relevant code before proposing changes.
+
+- For complex tasks, produce an implementation plan first.
+
+- Keep changes focused on the requested task.
+
+- Add regression tests for bug fixes.
+
+- Run relevant verification commands.
+
+- Summarize changes, test results and remaining risks.
+
+- Report any verification that could not be performed.
+
+## Security and boundaries
+
+- Never read or expose any credentials.
+
+- Do not deploy, push, or perform destructive Git operations without approval.
+
+- Do not apply database migrations to shared environments.
+
+- Do not modify unrelated files.
+
+- Ask before introducing new dependencies or changing public interfaces.
