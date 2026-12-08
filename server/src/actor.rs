@@ -16,6 +16,7 @@
 //! debugger responses. Report only the outcomes of local checks.
 
 use std::error::Error;
+use std::fmt;
 
 use openmls::prelude::tls_codec::{Deserialize, Serialize};
 use openmls::prelude::{
@@ -38,40 +39,135 @@ pub(crate) struct PreparedAdd {
     pub welcome: Vec<u8>,
 }
 
+/// State and fixture-policy failures are distinguishable from library failures.
+#[derive(Debug)]
+pub(crate) enum ActorError {
+    AlreadyJoined,
+    NotJoined,
+    CommitAlreadyPending,
+    NoPendingCommit,
+    CommitMismatch,
+    UnexpectedCredential,
+    UnexpectedGroup,
+    UnexpectedMessageType,
+    /// The original OpenMLS or provider error is available through `source()`.
+    Mls(Box<dyn Error>),
+    /// TLS wire encoding or decoding failed.
+    Codec(openmls::prelude::tls_codec::Error),
+}
+
+impl ActorError {
+    fn mls(source: impl Error + 'static) -> Self {
+        Self::Mls(Box::new(source))
+    }
+}
+
+impl fmt::Display for ActorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::AlreadyJoined => "actor already belongs to a group",
+            Self::NotJoined => "actor has no active group",
+            Self::CommitAlreadyPending => "a Commit is already pending",
+            Self::NoPendingCommit => "no Commit is pending",
+            Self::CommitMismatch => "echo differs from the pending Commit",
+            Self::UnexpectedCredential => "unexpected credential or signing key",
+            Self::UnexpectedGroup => "unexpected group ID",
+            Self::UnexpectedMessageType => "unexpected MLS message type",
+            Self::Mls(_) => "MLS operation failed",
+            Self::Codec(_) => "MLS wire encoding or decoding failed",
+        })
+    }
+}
+
+impl Error for ActorError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Mls(source) => Some(source.as_ref()),
+            Self::Codec(source) => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl From<openmls::prelude::tls_codec::Error> for ActorError {
+    fn from(source: openmls::prelude::tls_codec::Error) -> Self {
+        Self::Codec(source)
+    }
+}
+
+/// A device's signing keys and the public binding shared with peers.
+struct Identity {
+    signer: SignatureKeyPair,
+    credential: CredentialWithKey,
+}
+
+impl Identity {
+    /// Generates fresh signing keys and stores them in this device's provider.
+    fn new(name: &str, provider: &OpenMlsRustCrypto) -> Result<Self, ActorError> {
+        let signer =
+            SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).map_err(ActorError::mls)?;
+        signer.store(provider.storage()).map_err(ActorError::mls)?;
+        let credential = CredentialWithKey {
+            credential: BasicCredential::new(name.as_bytes().to_vec()).into(),
+            signature_key: signer.public().to_vec().into(),
+        };
+        Ok(Self { signer, credential })
+    }
+}
+
+/// Only a joined actor can have a pending submission.
+enum Membership {
+    Unjoined,
+    Member(Box<GroupSession>),
+}
+
+impl Membership {
+    fn session_mut(&mut self) -> Result<&mut GroupSession, ActorError> {
+        match self {
+            Self::Unjoined => Err(ActorError::NotJoined),
+            Self::Member(session) => Ok(session),
+        }
+    }
+
+    fn join(&mut self, group: MlsGroup) {
+        *self = Self::Member(Box::new(GroupSession {
+            group,
+            submission: SubmissionState::Ready,
+        }));
+    }
+}
+
+/// The applied group remains readable while OpenMLS stages a local change.
+struct GroupSession {
+    group: MlsGroup,
+    submission: SubmissionState,
+}
+
+/// OpenMLS owns the staged cryptographic state. The actor keeps the wire
+/// bytes to recognize its accepted Commit when the driver delivers it.
+enum SubmissionState {
+    Ready,
+    Pending { commit_bytes: Vec<u8> },
+}
+
 /// A single device with its own identity and at most one local MLS group.
 pub(crate) struct Actor {
     /// Actor-local cryptography, randomness, and in-memory key and group storage.
     provider: OpenMlsRustCrypto,
-    /// Private signing key and its public counterpart for this device.
-    signer: SignatureKeyPair,
-    /// Public identity and verification key registered with the scenario driver.
-    credential: CredentialWithKey,
-    /// Local group state, absent until creation or successful Welcome processing.
-    group: Option<MlsGroup>,
-    /// Wire bytes used to match an echo to the pending state held by OpenMLS.
-    pending_commit: Option<Vec<u8>>,
+    identity: Identity,
+    membership: Membership,
 }
 
 impl Actor {
-    /// Creates an unjoined actor using the UTF-8 bytes of `identity` as its
-    /// basic credential. Each call generates fresh keys, even for the same name.
-    ///
-    /// Returns an error if the signing key cannot be generated or stored.
-    pub(crate) fn new(identity: &str) -> Result<Self, Box<dyn Error>> {
+    /// Creates an unjoined actor with a fresh signing key and UTF-8 basic credential.
+    /// Fails if the signing key cannot be generated or stored.
+    pub(crate) fn new(name: &str) -> Result<Self, ActorError> {
         let provider = OpenMlsRustCrypto::default();
-        let signer = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm())?;
-        signer.store(provider.storage())?;
-        let credential = CredentialWithKey {
-            credential: BasicCredential::new(identity.as_bytes().to_vec()).into(),
-            signature_key: signer.public().to_vec().into(),
-        };
-
+        let identity = Identity::new(name, &provider)?;
         Ok(Self {
             provider,
-            signer,
-            credential,
-            group: None,
-            pending_commit: None,
+            identity,
+            membership: Membership::Unjoined,
         })
     }
 
@@ -80,122 +176,165 @@ impl Actor {
     /// the group from the Welcome and their local KeyPackage material.
     ///
     /// Fails if the actor already has a group or OpenMLS cannot create one.
-    pub(crate) fn create_group(&mut self) -> Result<&MlsGroup, Box<dyn Error>> {
-        if self.group.is_some() {
-            return Err("actor already belongs to a group".into());
+    pub(crate) fn create_group(&mut self) -> Result<&MlsGroup, ActorError> {
+        if matches!(self.membership, Membership::Member(_)) {
+            return Err(ActorError::AlreadyJoined);
         }
 
         let group = MlsGroup::builder()
             .ciphersuite(CIPHERSUITE)
             .use_ratchet_tree_extension(true)
-            .build(&self.provider, &self.signer, self.credential.clone())?;
-        Ok(self.group.insert(group))
+            .build(
+                &self.provider,
+                &self.identity.signer,
+                self.identity.credential.clone(),
+            )
+            .map_err(ActorError::mls)?;
+        self.membership.join(group);
+        self.group()
     }
 
     /// Returns the public identity and signing key peers should expect when
     /// checking this actor's KeyPackage or Welcome.
     pub(crate) fn credential(&self) -> &CredentialWithKey {
-        &self.credential
+        &self.identity.credential
     }
 
     /// Borrows the local group for inspecting its ID, roster, and applied epoch.
     /// Fails if the actor has yet to create or join a group.
-    pub(crate) fn group(&self) -> Result<&MlsGroup, Box<dyn Error>> {
-        self.group.as_ref().ok_or_else(|| "no active group".into())
+    pub(crate) fn group(&self) -> Result<&MlsGroup, ActorError> {
+        match &self.membership {
+            Membership::Unjoined => Err(ActorError::NotJoined),
+            Membership::Member(session) => Ok(&session.group),
+        }
     }
 
     /// Builds a public KeyPackage and stores its private material locally.
     /// Request a fresh package for each Add attempt, even after a lost race.
     ///
     /// Fails if OpenMLS cannot build or store the package.
-    pub(crate) fn key_package(&self) -> Result<KeyPackage, Box<dyn Error>> {
-        let bundle = KeyPackage::builder().build(
-            CIPHERSUITE,
-            &self.provider,
-            &self.signer,
-            self.credential.clone(),
-        )?;
+    pub(crate) fn key_package(&self) -> Result<KeyPackage, ActorError> {
+        let bundle = KeyPackage::builder()
+            .build(
+                CIPHERSUITE,
+                &self.provider,
+                &self.identity.signer,
+                self.identity.credential.clone(),
+            )
+            .map_err(ActorError::mls)?;
         Ok(bundle.key_package().clone())
     }
 
-    /// Stages an Add using the joiner's public `package`. Supply `expected`
+    /// Stages an Add using the public `joiner_key_package`. Supply `expected_joiner`
     /// independently from the scenario's trusted identity bindings.
     ///
     /// Returns the Commit and Welcome for delivery. The current epoch stays
     /// in effect until [`Self::apply_own_commit`] merges the pending change.
     ///
-    /// Fails on a credential or signing key mismatch, missing group, or an
-    /// error staging or encoding the messages.
+    /// Fails if unjoined, if another Commit is pending, if the joiner's identity
+    /// differs, or if staging or encoding fails.
     pub(crate) fn prepare_add(
         &mut self,
-        package: KeyPackage,
-        expected: &CredentialWithKey,
-    ) -> Result<PreparedAdd, Box<dyn Error>> {
-        let leaf = package.leaf_node();
-        if leaf.credential() != &expected.credential
-            || leaf.signature_key() != &expected.signature_key
-        {
-            return Err("unexpected KeyPackage identity".into());
+        joiner_key_package: KeyPackage,
+        expected_joiner: &CredentialWithKey,
+    ) -> Result<PreparedAdd, ActorError> {
+        let session = self.membership.session_mut()?;
+        if matches!(session.submission, SubmissionState::Pending { .. }) {
+            return Err(ActorError::CommitAlreadyPending);
         }
-        let group = self.group.as_mut().ok_or("no active group")?;
-        let (commit, welcome, _) = group.add_members(&self.provider, &self.signer, &[package])?;
-        let add = PreparedAdd {
-            commit: commit.tls_serialize_detached()?,
-            welcome: welcome.tls_serialize_detached()?,
+        let leaf = joiner_key_package.leaf_node();
+        if leaf.credential() != &expected_joiner.credential
+            || leaf.signature_key() != &expected_joiner.signature_key
+        {
+            return Err(ActorError::UnexpectedCredential);
+        }
+        let (commit, welcome, _) = session
+            .group
+            .add_members(&self.provider, &self.identity.signer, &[joiner_key_package])
+            .map_err(ActorError::mls)?;
+        let encoded = commit.tls_serialize_detached().and_then(|commit| {
+            let welcome = welcome.tls_serialize_detached()?;
+            Ok(PreparedAdd { commit, welcome })
+        });
+        let add = match encoded {
+            Ok(add) => add,
+            Err(error) => {
+                // No submission can be delivered, so undo the local staging.
+                session
+                    .group
+                    .clear_pending_commit(self.provider.storage())
+                    .map_err(ActorError::mls)?;
+                return Err(error.into());
+            }
         };
-        self.pending_commit = Some(add.commit.clone());
+        session.submission = SubmissionState::Pending {
+            commit_bytes: add.commit.clone(),
+        };
         Ok(add)
     }
 
     /// Merges this actor's pending Commit and advances its local epoch.
-    /// The driver supplies the exact bytes of the accepted Commit as `echo`.
+    /// The driver supplies the exact bytes of the accepted Commit as `accepted_commit_bytes`.
     ///
     /// A missing or mismatched echo leaves the pending change intact. Also
     /// fails if the group is absent or OpenMLS cannot merge the change.
-    pub(crate) fn apply_own_commit(&mut self, echo: &[u8]) -> Result<(), Box<dyn Error>> {
-        if self.pending_commit.as_deref() != Some(echo) {
-            return Err("echo does not match the pending Commit".into());
+    pub(crate) fn apply_own_commit(
+        &mut self,
+        accepted_commit_bytes: &[u8],
+    ) -> Result<(), ActorError> {
+        let session = self.membership.session_mut()?;
+        let SubmissionState::Pending { commit_bytes } = &session.submission else {
+            return Err(ActorError::NoPendingCommit);
+        };
+        if commit_bytes.as_slice() != accepted_commit_bytes {
+            return Err(ActorError::CommitMismatch);
         }
-        let group = self.group.as_mut().ok_or("no active group")?;
-        group.merge_pending_commit(&self.provider)?;
-        self.pending_commit = None;
+        session
+            .group
+            .merge_pending_commit(&self.provider)
+            .map_err(ActorError::mls)?;
+        session.submission = SubmissionState::Ready;
         Ok(())
     }
 
     /// Joins from a serialized Welcome using the private material retained by
-    /// [`Self::key_package`]. The driver supplies the expected `group_id` and
-    /// `inviter` so the actor can verify both before installing the group.
+    /// [`Self::key_package`]. The driver supplies the `expected_group_id` and
+    /// `expected_inviter` so the actor can verify both before installing the group.
     ///
     /// Fails if already joined, if the Welcome cannot be decoded or processed,
     /// or if the group ID, sender credential, or sender signing key differs.
     pub(crate) fn join(
         &mut self,
-        bytes: &[u8],
-        group_id: &GroupId,
-        inviter: &CredentialWithKey,
-    ) -> Result<(), Box<dyn Error>> {
-        if self.group.is_some() {
-            return Err("actor already belongs to a group".into());
+        welcome_bytes: &[u8],
+        expected_group_id: &GroupId,
+        expected_inviter: &CredentialWithKey,
+    ) -> Result<(), ActorError> {
+        if matches!(self.membership, Membership::Member(_)) {
+            return Err(ActorError::AlreadyJoined);
         }
         let MlsMessageBodyIn::Welcome(welcome) =
-            MlsMessageIn::tls_deserialize_exact(bytes)?.extract()
+            MlsMessageIn::tls_deserialize_exact(welcome_bytes)?.extract()
         else {
-            return Err("expected a Welcome".into());
+            return Err(ActorError::UnexpectedMessageType);
         };
         let staged = StagedWelcome::new_from_welcome(
             &self.provider,
             &MlsGroupJoinConfig::default(),
             welcome,
             None,
-        )?;
-        let sender = staged.welcome_sender()?;
-        if staged.group_context().group_id() != group_id
-            || sender.credential() != &inviter.credential
-            || sender.signature_key() != &inviter.signature_key
-        {
-            return Err("unexpected group or Welcome sender".into());
+        )
+        .map_err(ActorError::mls)?;
+        if staged.group_context().group_id() != expected_group_id {
+            return Err(ActorError::UnexpectedGroup);
         }
-        self.group = Some(staged.into_group(&self.provider)?);
+        let sender = staged.welcome_sender().map_err(ActorError::mls)?;
+        if sender.credential() != &expected_inviter.credential
+            || sender.signature_key() != &expected_inviter.signature_key
+        {
+            return Err(ActorError::UnexpectedCredential);
+        }
+        let group = staged.into_group(&self.provider).map_err(ActorError::mls)?;
+        self.membership.join(group);
         Ok(())
     }
 
@@ -204,9 +343,11 @@ impl Actor {
     /// ratchet within the same epoch.
     ///
     /// Fails without a group or if OpenMLS cannot create or encode the message.
-    pub(crate) fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
-        let group = self.group.as_mut().ok_or("no active group")?;
-        let message = group.create_message(&self.provider, &self.signer, plaintext)?;
+    pub(crate) fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, ActorError> {
+        let group = &mut self.membership.session_mut()?.group;
+        let message = group
+            .create_message(&self.provider, &self.identity.signer, plaintext)
+            .map_err(ActorError::mls)?;
         Ok(message.tls_serialize_detached()?)
     }
 
@@ -216,13 +357,17 @@ impl Actor {
     ///
     /// Fails without a group, for malformed or non-application messages, or
     /// when OpenMLS cannot authenticate or decrypt the message.
-    pub(crate) fn decrypt(&mut self, bytes: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
-        let group = self.group.as_mut().ok_or("no active group")?;
-        let message = MlsMessageIn::tls_deserialize_exact(bytes)?.try_into_protocol_message()?;
-        let processed = group.process_message(&self.provider, message)?;
+    pub(crate) fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, ActorError> {
+        let group = &mut self.membership.session_mut()?.group;
+        let message = MlsMessageIn::tls_deserialize_exact(ciphertext)?
+            .try_into_protocol_message()
+            .map_err(|_| ActorError::UnexpectedMessageType)?;
+        let processed = group
+            .process_message(&self.provider, message)
+            .map_err(ActorError::mls)?;
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(message) => Ok(message.into_bytes()),
-            _ => Err("expected an application message".into()),
+            _ => Err(ActorError::UnexpectedMessageType),
         }
     }
 }
@@ -238,7 +383,10 @@ mod tests {
         let group_id = alice.create_group()?.group_id().clone();
         let add = alice.prepare_add(bob.key_package()?, bob.credential())?;
 
-        assert!(alice.apply_own_commit(&add.welcome).is_err());
+        assert!(matches!(
+            alice.apply_own_commit(&add.welcome),
+            Err(ActorError::CommitMismatch)
+        ));
         assert_eq!(alice.group()?.epoch().as_u64(), 0);
         assert_eq!(alice.group()?.members().count(), 1);
         alice.apply_own_commit(&add.commit)?;
@@ -262,9 +410,53 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_membership_transitions() -> Result<(), ActorError> {
+        let mut alice = Actor::new("alice")?;
+        assert!(matches!(
+            alice.encrypt(b"hello"),
+            Err(ActorError::NotJoined)
+        ));
+        alice.create_group()?;
+        assert!(matches!(
+            alice.create_group(),
+            Err(ActorError::AlreadyJoined)
+        ));
+        assert!(matches!(
+            alice.apply_own_commit(&[]),
+            Err(ActorError::NoPendingCommit)
+        ));
+        assert_eq!(alice.group()?.epoch().as_u64(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_adds_preserve_the_original_submission() -> Result<(), ActorError> {
+        let mut alice = Actor::new("alice")?;
+        let bob = Actor::new("bob")?;
+        let charlie = Actor::new("charlie")?;
+        alice.create_group()?;
+        assert!(matches!(
+            alice.prepare_add(bob.key_package()?, charlie.credential()),
+            Err(ActorError::UnexpectedCredential)
+        ));
+        let add = alice.prepare_add(bob.key_package()?, bob.credential())?;
+        assert!(matches!(
+            alice.prepare_add(charlie.key_package()?, charlie.credential()),
+            Err(ActorError::CommitAlreadyPending)
+        ));
+        alice.apply_own_commit(&add.commit)?;
+        assert!(matches!(
+            alice.apply_own_commit(&add.commit),
+            Err(ActorError::NoPendingCommit)
+        ));
+        assert_eq!(alice.group()?.epoch().as_u64(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn alice_creates_group_at_epoch_zero() -> Result<(), Box<dyn Error>> {
         let mut alice = Actor::new("alice")?;
-        let public_key = alice.signer.public().to_vec();
+        let public_key = alice.identity.signer.public().to_vec();
         let group = alice.create_group()?;
 
         assert!(group.is_active());
