@@ -1,6 +1,6 @@
 # MLS Relay Lab architecture
 
-**Status** · Proposed. The Rust server and TypeScript visualization are starter projects.
+**Status** · Partially implemented. The Rust demo runs the Alice and Bob flow in memory. The durable relay and browser debugger are planned.
 
 MLS Relay Lab is a local MLS Delivery Service simulator with a visual debugger. Three scripted actors, Alice, Bob, and Charlie, use real OpenMLS groups and messages. The demo shows how a relay chooses between competing Commits, how each actor catches up independently, and what survives a relay restart. The main view shows a protocol timeline, each actor's local epoch, and delivery attempts.
 
@@ -30,6 +30,10 @@ flowchart LR
 | Browser | Drives scenarios and renders sanitized snapshots and trace events. Reads actor outcomes such as decryption success and relay outcomes such as admission and retry. |
 
 Use one local Rust process with Tokio and Axum. Actor and relay code have separate interfaces and storage. This is a trusted fixture harness with a logical boundary inside a shared process. Bind the control API to loopback. Keep group secrets, private credentials, plaintext, raw MLS payloads, and epoch authenticators out of browser responses and logs. Routing metadata such as actor IDs, group IDs, epochs, message kinds, and sizes is visible to the relay. The fixture trace can report whether active actors agree on their MLS epoch authenticator, using a boolean comparison inside the harness.
+
+### Actor state
+
+Each actor owns a stable device identity, an independent OpenMLS provider, and its current membership. Only a joined actor has a group session. While an Add is pending, the session still exposes the applied epoch and member list. [ADR 0002](decisions/0002-actor-state.md) describes the transitions and how the actor recognizes its own accepted Commit.
 
 ## Ordering and delivery
 
