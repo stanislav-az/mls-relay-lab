@@ -39,11 +39,22 @@ pub(crate) struct PreparedAdd {
     pub welcome: Vec<u8>,
 }
 
+/// Serialized Remove Commit for every member of the pre-removal roster.
+pub(crate) struct PreparedRemove(Vec<u8>);
+
+impl PreparedRemove {
+    /// The author receives the same bytes as every other recipient.
+    pub(crate) fn as_commit(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// State and fixture-policy failures are distinguishable from library failures.
 #[derive(Debug)]
 pub(crate) enum ActorError {
     AlreadyJoined,
     NotJoined,
+    NotMember,
     CommitAlreadyPending,
     NoPendingCommit,
     CommitMismatch,
@@ -67,6 +78,7 @@ impl fmt::Display for ActorError {
         f.write_str(match self {
             Self::AlreadyJoined => "actor already belongs to a group",
             Self::NotJoined => "actor has no active group",
+            Self::NotMember => "given credential is not a member of active group",
             Self::CommitAlreadyPending => "a Commit is already pending",
             Self::NoPendingCommit => "no Commit is pending",
             Self::CommitMismatch => "echo differs from the pending Commit",
@@ -201,7 +213,7 @@ impl Actor {
     }
 
     /// Borrows the local group for inspecting its ID, roster, and applied epoch.
-    /// Fails if the actor has yet to create or join a group.
+    /// Fails before joining or after removal.
     pub(crate) fn group(&self) -> Result<&MlsGroup, ActorError> {
         match &self.membership {
             Membership::Unjoined => Err(ActorError::NotJoined),
@@ -273,6 +285,48 @@ impl Actor {
         Ok(add)
     }
 
+    /// Stages removal of the exact fixture credential and signing key.
+    /// Returns NotMember if no leaf matches both, even if a name matches.
+    /// The applied roster stays unchanged until the accepted Commit is merged.
+    pub(crate) fn prepare_remove(
+        &mut self,
+        expected_member: &CredentialWithKey,
+    ) -> Result<PreparedRemove, ActorError> {
+        let session = self.membership.session_mut()?;
+        if matches!(session.submission, SubmissionState::Pending { .. }) {
+            return Err(ActorError::CommitAlreadyPending);
+        }
+        let member = session
+            .group
+            .members()
+            .find(|member| {
+                member.credential == expected_member.credential
+                    && member.signature_key == expected_member.signature_key.as_slice()
+            })
+            .map(|member| member.index)
+            .ok_or(ActorError::NotMember)?;
+        let (commit, _, _) = session
+            .group
+            .remove_members(&self.provider, &self.identity.signer, &[member])
+            .map_err(ActorError::mls)?;
+        let encoded = commit.tls_serialize_detached().map(PreparedRemove);
+        let remove = match encoded {
+            Ok(remove) => remove,
+            Err(error) => {
+                // Clear the pending OpenMLS Commit if serialization fails.
+                session
+                    .group
+                    .clear_pending_commit(self.provider.storage())
+                    .map_err(ActorError::mls)?;
+                return Err(error.into());
+            }
+        };
+        session.submission = SubmissionState::Pending {
+            commit_bytes: remove.as_commit().to_vec(),
+        };
+        Ok(remove)
+    }
+
     /// Merges this actor's pending Commit and advances its local epoch.
     /// The driver supplies the exact bytes of the accepted Commit as `accepted_commit_bytes`.
     ///
@@ -294,6 +348,35 @@ impl Actor {
             .merge_pending_commit(&self.provider)
             .map_err(ActorError::mls)?;
         session.submission = SubmissionState::Ready;
+        Ok(())
+    }
+
+    /// Authenticates and merges another member's accepted Commit.
+    /// A successful merge supersedes any local candidate. If the Commit
+    /// removes this device, retire its session but retain its identity and
+    /// provider. Authors use [`Self::apply_own_commit`] for their own echo.
+    pub(crate) fn apply_commit(&mut self, commit_bytes: &[u8]) -> Result<(), ActorError> {
+        let session = self.membership.session_mut()?;
+        let message = MlsMessageIn::tls_deserialize_exact(commit_bytes)?
+            .try_into_protocol_message()
+            .map_err(|_| ActorError::UnexpectedMessageType)?;
+        let processed = session
+            .group
+            .process_message(&self.provider, message)
+            .map_err(ActorError::mls)?;
+        let staged_commit = match processed.into_content() {
+            ProcessedMessageContent::StagedCommitMessage(msg) => Ok(*msg),
+            _ => Err(ActorError::UnexpectedMessageType),
+        }?;
+        session
+            .group
+            .merge_staged_commit(&self.provider, staged_commit)
+            .map_err(ActorError::mls)?;
+        if session.group.is_active() {
+            session.submission = SubmissionState::Ready;
+        } else {
+            self.membership = Membership::Unjoined;
+        }
         Ok(())
     }
 
@@ -376,6 +459,134 @@ impl Actor {
 mod tests {
     use super::*;
 
+    fn assert_agreement(actors: &[&Actor], epoch: u64) -> Result<(), ActorError> {
+        let reference = actors[0].group()?;
+        for actor in actors {
+            let group = actor.group()?;
+            assert!(group.is_active());
+            assert_eq!(group.group_id(), reference.group_id());
+            assert_eq!(group.epoch().as_u64(), epoch);
+            assert!(
+                group.epoch_authenticator().as_slice()
+                    == reference.epoch_authenticator().as_slice()
+            );
+            assert_eq!(group.members().count(), actors.len());
+            for expected in actors {
+                let binding = expected.credential();
+                assert!(group.members().any(|member| {
+                    member.credential == binding.credential
+                        && member.signature_key == binding.signature_key.as_slice()
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    fn alice_and_bob() -> Result<(Actor, Actor), ActorError> {
+        let mut alice = Actor::new("alice")?;
+        let mut bob = Actor::new("bob")?;
+        let group_id = alice.create_group()?.group_id().clone();
+        let add = alice.prepare_add(bob.key_package()?, bob.credential())?;
+        alice.apply_own_commit(&add.commit)?;
+        bob.join(&add.welcome, &group_id, alice.credential())?;
+        assert_eq!(bob.group()?.group_id(), &group_id);
+        assert_agreement(&[&alice, &bob], 1)?;
+        Ok((alice, bob))
+    }
+
+    fn add_charlie(alice: &mut Actor, bob: &mut Actor) -> Result<Actor, ActorError> {
+        let mut charlie = Actor::new("charlie")?;
+        let add = alice.prepare_add(charlie.key_package()?, charlie.credential())?;
+        alice.apply_own_commit(&add.commit)?;
+        bob.apply_commit(&add.commit)?;
+        charlie.join(&add.welcome, alice.group()?.group_id(), alice.credential())?;
+        assert_agreement(&[alice, bob, &charlie], 2)?;
+        Ok(charlie)
+    }
+
+    // Hold back Charlie's delivery so he still has the full epoch 2 state.
+    fn remove_while_offline() -> Result<(Actor, Actor, Actor, PreparedRemove), ActorError> {
+        let (mut alice, mut bob) = alice_and_bob()?;
+        let charlie = add_charlie(&mut alice, &mut bob)?;
+        let remove = alice.prepare_remove(charlie.credential())?;
+        assert_agreement(&[&alice, &bob, &charlie], 2)?;
+        alice.apply_own_commit(remove.as_commit())?;
+        bob.apply_commit(remove.as_commit())?;
+        assert_agreement(&[&alice, &bob], 3)?;
+        assert_eq!(charlie.group()?.epoch().as_u64(), 2);
+        Ok((alice, bob, charlie, remove))
+    }
+
+    #[test]
+    fn charlie_cannot_decrypt_before_joining_but_can_read_current_messages()
+    -> Result<(), ActorError> {
+        let (mut alice, mut bob) = alice_and_bob()?;
+        let earlier = alice.encrypt(b"before")?;
+        assert_eq!(bob.decrypt(&earlier)?, b"before");
+
+        let mut charlie = add_charlie(&mut alice, &mut bob)?;
+        assert!(matches!(charlie.decrypt(&earlier), Err(ActorError::Mls(_))));
+        let current = alice.encrypt(b"during")?;
+        assert_eq!(bob.decrypt(&current)?, b"during");
+        assert_eq!(charlie.decrypt(&current)?, b"during");
+        Ok(())
+    }
+
+    #[test]
+    fn pre_removal_state_cannot_decrypt_fresh_messages() -> Result<(), ActorError> {
+        let (mut alice, mut bob, mut charlie, _) = remove_while_offline()?;
+        let fresh = alice.encrypt(b"after")?;
+        assert_eq!(bob.decrypt(&fresh)?, b"after");
+        assert!(matches!(charlie.decrypt(&fresh), Err(ActorError::Mls(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn applying_own_removal_retires_the_session() -> Result<(), ActorError> {
+        let (_, _, mut charlie, remove) = remove_while_offline()?;
+        charlie.apply_commit(remove.as_commit())?;
+        assert!(matches!(charlie.group(), Err(ActorError::NotJoined)));
+        assert!(matches!(
+            charlie.encrypt(b"after"),
+            Err(ActorError::NotJoined)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_removing_a_nonmember() -> Result<(), ActorError> {
+        let (mut alice, bob) = alice_and_bob()?;
+        let charlie = Actor::new("charlie")?;
+        assert!(matches!(
+            alice.prepare_remove(charlie.credential()),
+            Err(ActorError::NotMember)
+        ));
+        assert_agreement(&[&alice, &bob], 1)
+    }
+
+    #[test]
+    fn removal_requires_the_members_signing_key() -> Result<(), ActorError> {
+        let (mut alice, bob) = alice_and_bob()?;
+        let other_bob = Actor::new("bob")?;
+        assert!(matches!(
+            alice.prepare_remove(other_bob.credential()),
+            Err(ActorError::UnexpectedCredential | ActorError::NotMember)
+        ));
+        alice.prepare_remove(bob.credential())?;
+        Ok(())
+    }
+
+    #[test]
+    fn apply_commit_rejects_application_data() -> Result<(), ActorError> {
+        let (mut alice, mut bob) = alice_and_bob()?;
+        let message = alice.encrypt(b"application")?;
+        assert!(matches!(
+            bob.apply_commit(&message),
+            Err(ActorError::UnexpectedMessageType)
+        ));
+        assert_agreement(&[&alice, &bob], 1)
+    }
+
     #[test]
     fn bob_joins_and_decrypts_alices_message() -> Result<(), Box<dyn Error>> {
         let mut alice = Actor::new("alice")?;
@@ -392,15 +603,8 @@ mod tests {
         alice.apply_own_commit(&add.commit)?;
         bob.join(&add.welcome, &group_id, alice.credential())?;
 
-        for group in [alice.group()?, bob.group()?] {
-            assert_eq!(group.group_id(), &group_id);
-            assert_eq!(group.epoch().as_u64(), 1);
-            assert_eq!(group.members().count(), 2);
-        }
-        assert!(
-            alice.group()?.epoch_authenticator().as_slice()
-                == bob.group()?.epoch_authenticator().as_slice()
-        );
+        assert_eq!(alice.group()?.group_id(), &group_id);
+        assert_agreement(&[&alice, &bob], 1)?;
 
         let ciphertext = alice.encrypt(b"Hello, Bob!")?;
         assert_eq!(bob.decrypt(&ciphertext)?, b"Hello, Bob!");
