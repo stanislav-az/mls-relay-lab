@@ -46,6 +46,11 @@ Use short, imperative commit subjects that identify the change. Changes spanning
 
 - Report any verification that could not be performed.
 
+- Add code documentation where appropriate.
+
+- Function, parameter, structure, etc. names should be concise yet meaningful -
+  e.g. indescriptive "bytes" parameter should be "message_bytes".
+
 ## Security and boundaries
 
 - Never read or expose any credentials.
@@ -57,3 +62,14 @@ Use short, imperative commit subjects that identify the change. Changes spanning
 - Do not modify unrelated files.
 
 - Ask before introducing new dependencies or changing public interfaces.
+
+### Sandbox rules
+
+Since by default file system and network access is restricted in a sandbox environment:
+
+- If you encounter access errors during running dependencies installation, build, test, or other commands -
+  do not try to workaround or ask elevated permissions, instead give the shell commands
+  to human and let him run it, afterwards continue with implementation.
+
+- On the other hand, if you doing research and you need to access online or local file resource,
+  then you should ask for elevated permissions to do so.
