@@ -380,6 +380,21 @@ impl Actor {
         Ok(())
     }
 
+    /// Abandon a definitively losing candidate. A missing response alone
+    /// is insufficient because the relay might already have accepted it.
+    pub(crate) fn discard_pending_commit(&mut self) -> Result<(), ActorError> {
+        let session = self.membership.session_mut()?;
+        if !matches!(session.submission, SubmissionState::Pending { .. }) {
+            return Err(ActorError::NoPendingCommit);
+        }
+        session
+            .group
+            .clear_pending_commit(self.provider.storage())
+            .map_err(ActorError::mls)?;
+        session.submission = SubmissionState::Ready;
+        Ok(())
+    }
+
     /// Authenticates and merges another member's accepted Commit.
     /// A successful merge supersedes any local candidate. If the Commit
     /// removes this device, retire its session but retain its identity and
@@ -544,6 +559,21 @@ mod tests {
         assert_agreement(&[&alice, &bob], 3)?;
         assert_eq!(charlie.group()?.epoch().as_u64(), 2);
         Ok((alice, bob, charlie, remove))
+    }
+
+    #[test]
+    fn discarded_add_cannot_be_merged_and_can_be_reprepared() -> Result<(), ActorError> {
+        let (mut alice, bob) = alice_and_bob()?;
+        let charlie = Actor::new("charlie")?;
+        let lost = alice.prepare_add(charlie.key_package()?, charlie.credential())?;
+        alice.discard_pending_commit()?;
+        assert!(matches!(
+            alice.apply_own_commit(&lost.commit),
+            Err(ActorError::NoPendingCommit)
+        ));
+        assert_agreement(&[&alice, &bob], 1)?;
+        alice.prepare_add(charlie.key_package()?, charlie.credential())?;
+        Ok(())
     }
 
     #[test]
