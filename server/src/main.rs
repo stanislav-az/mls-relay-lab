@@ -95,5 +95,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Charlie retained a session after removal".into());
     }
     println!("Charlie processed his removal and retired his session.");
+
+    let update = bob.prepare_self_update()?;
+    check_epoch(&alice, &[&bob], 3)?;
+    bob.apply_own_commit(&update)?;
+    alice.apply_commit(&update)?;
+    check_epoch(&alice, &[&bob], 4)?;
+    let message = bob.encrypt(b"After the update")?;
+    if alice.decrypt(&message)?.as_slice() != b"After the update" {
+        return Err("epoch 4 message mismatch".into());
+    }
+    println!(
+        "Bob refreshed his key at epoch 4. Alice decrypted his message. The roster is unchanged."
+    );
     Ok(())
 }

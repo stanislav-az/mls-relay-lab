@@ -20,8 +20,9 @@ use std::fmt;
 
 use openmls::prelude::tls_codec::{Deserialize, Serialize};
 use openmls::prelude::{
-    BasicCredential, Ciphersuite, CredentialWithKey, GroupId, KeyPackage, MlsGroup,
-    MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, ProcessedMessageContent, StagedWelcome,
+    BasicCredential, Ciphersuite, CredentialWithKey, GroupId, KeyPackage, LeafNodeParameters,
+    MlsGroup, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, ProcessedMessageContent,
+    StagedWelcome,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
@@ -309,11 +310,39 @@ impl Actor {
             .group
             .remove_members(&self.provider, &self.identity.signer, &[member])
             .map_err(ActorError::mls)?;
-        let encoded = commit.tls_serialize_detached().map(PreparedRemove);
-        let remove = match encoded {
-            Ok(remove) => remove,
+        self.record_commit(commit).map(PreparedRemove)
+    }
+
+    /// Stages a fresh leaf encryption key while retaining the signing identity.
+    /// The harness uses inline proposals only, so no queued membership changes
+    /// accompany this Commit. Deliver it to the whole roster, including its author.
+    pub(crate) fn prepare_self_update(&mut self) -> Result<Vec<u8>, ActorError> {
+        let session = self.membership.session_mut()?;
+        if matches!(session.submission, SubmissionState::Pending { .. }) {
+            return Err(ActorError::CommitAlreadyPending);
+        }
+        let (commit, _, _) = session
+            .group
+            .self_update(
+                &self.provider,
+                &self.identity.signer,
+                LeafNodeParameters::default(),
+            )
+            .map_err(ActorError::mls)?
+            .into_contents();
+        self.record_commit(commit)
+    }
+
+    /// Retain the exact echo for a Commit without a Welcome. Roll back
+    /// OpenMLS staging if the driver cannot receive an encoded message.
+    fn record_commit(
+        &mut self,
+        commit: openmls::prelude::MlsMessageOut,
+    ) -> Result<Vec<u8>, ActorError> {
+        let session = self.membership.session_mut()?;
+        let commit_bytes = match commit.tls_serialize_detached() {
+            Ok(encoded) => encoded,
             Err(error) => {
-                // Clear the pending OpenMLS Commit if serialization fails.
                 session
                     .group
                     .clear_pending_commit(self.provider.storage())
@@ -322,9 +351,9 @@ impl Actor {
             }
         };
         session.submission = SubmissionState::Pending {
-            commit_bytes: remove.as_commit().to_vec(),
+            commit_bytes: commit_bytes.clone(),
         };
-        Ok(remove)
+        Ok(commit_bytes)
     }
 
     /// Merges this actor's pending Commit and advances its local epoch.
@@ -515,6 +544,47 @@ mod tests {
         assert_agreement(&[&alice, &bob], 3)?;
         assert_eq!(charlie.group()?.epoch().as_u64(), 2);
         Ok((alice, bob, charlie, remove))
+    }
+
+    #[test]
+    fn self_update_advances_epoch_without_changing_membership() -> Result<(), ActorError> {
+        let (mut alice, mut bob) = alice_and_bob()?;
+        let group_id = alice.group()?.group_id().clone();
+        let update = bob.prepare_self_update()?;
+        assert_agreement(&[&alice, &bob], 1)?;
+
+        bob.apply_own_commit(&update)?;
+        assert_eq!(alice.group()?.epoch().as_u64(), 1);
+        assert!(
+            alice.group()?.epoch_authenticator().as_slice()
+                != bob.group()?.epoch_authenticator().as_slice()
+        );
+        alice.apply_commit(&update)?;
+        assert_eq!(alice.group()?.group_id(), &group_id);
+        assert_agreement(&[&alice, &bob], 2)?;
+
+        assert_eq!(alice.decrypt(&bob.encrypt(b"updated")?)?, b"updated");
+        assert_eq!(bob.decrypt(&alice.encrypt(b"reply")?)?, b"reply");
+        Ok(())
+    }
+
+    #[test]
+    fn self_update_requires_membership_and_preserves_pending_commit() -> Result<(), ActorError> {
+        let mut alice = Actor::new("alice")?;
+        assert!(matches!(
+            alice.prepare_self_update(),
+            Err(ActorError::NotJoined)
+        ));
+        alice.create_group()?;
+        let bob = Actor::new("bob")?;
+        let add = alice.prepare_add(bob.key_package()?, bob.credential())?;
+        assert!(matches!(
+            alice.prepare_self_update(),
+            Err(ActorError::CommitAlreadyPending)
+        ));
+        alice.apply_own_commit(&add.commit)?;
+        assert_eq!(alice.group()?.members().count(), 2);
+        Ok(())
     }
 
     #[test]
