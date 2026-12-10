@@ -1,8 +1,18 @@
 # MLS Relay Lab architecture
 
-**Status** · Partially implemented. The Rust demo runs the Alice and Bob flow in memory. The durable relay and browser debugger are planned.
+**Status** · The Rust demo runs a scripted three-actor MLS scenario in memory. Durable delivery, fault scheduling, the control API, and the browser debugger are planned.
 
-MLS Relay Lab is a local MLS Delivery Service simulator with a visual debugger. Three scripted actors, Alice, Bob, and Charlie, use real OpenMLS groups and messages. The demo shows how a relay chooses between competing Commits, how each actor catches up independently, and what survives a relay restart. The main view shows a protocol timeline, each actor's local epoch, and delivery attempts.
+## Current implementation
+
+The [scenario driver](../server/src/scenario.rs) controls submission and delivery order. Each [actor](../server/src/actor.rs) has its own OpenMLS provider and a fixture credential bound to its signing key. OpenMLS handles cryptographic randomness.
+
+Alice creates the group and adds Bob through his KeyPackage and Welcome. At epoch 1, Alice prepares an Add for Charlie while Bob prepares a self-update. The [in-memory relay](../server/src/relay.rs) checks sender membership and base epoch, accepts Bob's Commit first, and rejects Alice's stale Add without releasing its Welcome. Bob merges his pending Commit. Alice discards hers, applies Bob's Commit, and retries with a fresh KeyPackage. Charlie joins at epoch 3. Alice then removes him at epoch 4.
+
+The driver delivers Commits and Welcomes synchronously and passes application ciphertext directly between actors. After each Commit, it checks that active actors agree on the epoch and epoch authenticator and that recipients can decrypt current messages. Charlie cannot decrypt an epoch 1 message after joining. The driver delays his removal Commit so it can also verify that his epoch 3 state cannot decrypt fresh epoch 4 data.
+
+## Target architecture
+
+The following sections describe the intended first release. The durable relay will let actors catch up independently after delays or a relay restart. The browser debugger will show a protocol timeline, each actor's local epoch, and delivery attempts.
 
 The first release runs one group per scenario with one device per actor. It covers group creation, Add, Remove, self-update, and encrypted application messages. Membership proposals are included inline in their Commits. The topology labels Relay A, B, and C represent logical actor links to one ordering service. Matrix homeservers, Matrix room state resolution, MIMI interoperability, and coordination across relay replicas are outside this release.
 
@@ -33,7 +43,7 @@ Use one local Rust process with Tokio and Axum. Actor and relay code have separa
 
 ### Actor state
 
-Each actor owns a stable device identity, an independent OpenMLS provider, and its current membership. Only a joined actor has a group session. While an Add is pending, the session still exposes the applied epoch and member list. [ADR 0002](decisions/0002-actor-state.md) describes the transitions and how the actor recognizes its own accepted Commit.
+Each actor owns a stable device identity, an independent OpenMLS provider, and its current membership. Only a joined actor has a group session. While a Commit is pending, the session still exposes the applied epoch and member list. [ADR 0002](decisions/0002-actor-state.md) describes the transitions and how the actor recognizes its own accepted Commit.
 
 ## Ordering and delivery
 
