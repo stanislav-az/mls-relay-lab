@@ -1,5 +1,4 @@
-//! File-backed actor storage experiment. The scenario still drives in-memory
-//! actors. These tests run the same MLS operations with a transaction-local actor.
+//! File-backed actor storage. Each MLS operation uses a transaction-local actor.
 
 use super::*;
 use crate::relay::{Candidate, Change, Device};
@@ -11,7 +10,7 @@ use std::path::Path;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Default)]
-struct JsonCodec;
+pub(crate) struct JsonCodec;
 
 impl Codec for JsonCodec {
     type Error = serde_json::Error;
@@ -25,7 +24,7 @@ impl Codec for JsonCodec {
     }
 }
 
-struct Provider<'tx> {
+pub(crate) struct Provider<'tx> {
     storage: SqliteStorageProvider<JsonCodec, &'tx Connection>,
     crypto: RustCrypto,
 }
@@ -55,10 +54,10 @@ impl<'tx> OpenMlsProvider for Provider<'tx> {
     }
 }
 
-struct ActorStore(Connection);
+pub(crate) struct ActorStore(Connection);
 
 impl ActorStore {
-    fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
         let mut connection = Connection::open(path)?;
         SqliteStorageProvider::<JsonCodec, _>::new(&mut connection).run_migrations()?;
         connection.execute_batch(
@@ -75,7 +74,7 @@ impl ActorStore {
         Ok(Self(connection))
     }
 
-    fn create_identity(&mut self, name: &str) -> Result<()> {
+    pub(crate) fn create_identity(&mut self, name: &str) -> Result<()> {
         let tx = self.0.transaction()?;
         let identity = Identity::new(name, &Provider::new(&tx))?;
         tx.execute(
@@ -84,6 +83,57 @@ impl ActorStore {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Reopen existing files without accidentally creating an empty replacement.
+    pub(crate) fn reopen(self) -> Result<Self> {
+        let path = self
+            .0
+            .path()
+            .ok_or("expected file-backed actor")?
+            .to_owned();
+        drop(self);
+        Ok(Self(Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?))
+    }
+
+    pub(crate) fn create_group(&mut self) -> Result<GroupId> {
+        let tx = self.0.transaction()?;
+        let provider = Provider::new(&tx);
+        let identity = Self::identity(&tx, &provider)?;
+        let mut actor = Actor {
+            provider,
+            identity,
+            membership: Membership::Unjoined,
+        };
+        let group_id = actor.create_group()?.group_id().clone();
+        tx.execute(
+            "INSERT INTO inbox_progress VALUES (?1, 0)",
+            [group_id.as_slice()],
+        )?;
+        tx.commit()?;
+        Ok(group_id)
+    }
+
+    /// Local operations such as encryption and KeyPackage generation also write
+    /// OpenMLS state. Publish their output only after committing those writes.
+    pub(crate) fn local<T>(
+        &mut self,
+        group_id: &GroupId,
+        operation: impl FnOnce(&mut Actor<Provider<'_>>) -> std::result::Result<T, ActorError>,
+    ) -> Result<T> {
+        let tx = self.0.transaction()?;
+        let mut actor = Self::load(&tx, group_id)?;
+        let value = operation(&mut actor)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    pub(crate) fn applied_through(&mut self, group_id: &GroupId) -> Result<u64> {
+        let tx = self.0.transaction()?;
+        Self::cursor(&tx, group_id)
     }
 
     fn identity(tx: &Transaction<'_>, provider: &Provider<'_>) -> Result<Identity> {
@@ -161,27 +211,30 @@ impl ActorStore {
     }
 
     /// Preparing a submission writes both representations, leaving the applied cursor alone.
-    fn prepare(
+    pub(crate) fn prepare(
         &mut self,
         group_id: &GroupId,
         id: &str,
         sender: Device,
-        operation: impl FnOnce(&mut Actor<Provider<'_>>) -> Result<Change>,
+        operation: impl FnOnce(&mut Actor<Provider<'_>>) -> Result<(Vec<u8>, Change)>,
     ) -> Result<Candidate> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut actor = Self::load(&tx, group_id)?;
         let base_epoch = actor.group()?.epoch().as_u64();
-        let change = operation(&mut actor)?;
+        let (commit, change) = operation(&mut actor)?;
         let session = actor.membership.session_mut()?;
         let SubmissionState::Pending { commit_bytes } = &session.submission else {
             return Err("expected a staged Commit".into());
         };
+        if commit_bytes != &commit {
+            return Err(ActorError::CommitMismatch.into());
+        }
         let candidate = Candidate {
             sender,
             base_epoch,
-            commit: commit_bytes.clone(),
+            commit,
             change,
         };
         tx.execute(
@@ -194,7 +247,7 @@ impl ActorStore {
 
     /// Process a confirmed winner. Discarding a losing candidate is part of the
     /// same inbox transaction as authenticating and applying the peer's Commit.
-    fn apply_winner(
+    pub(crate) fn apply_winner(
         &mut self,
         group_id: &GroupId,
         position: u64,
@@ -222,7 +275,7 @@ impl ActorStore {
 
     /// Discard the working group on every exit. Only committed storage is
     /// used to construct the next actor. Results may be published after commit.
-    fn apply<T>(
+    pub(crate) fn apply<T>(
         &mut self,
         group_id: &GroupId,
         position: u64,
@@ -287,62 +340,32 @@ impl ActorStore {
 /// Applied and Duplicate both acknowledge the durable prefix. Only an applied
 /// delivery can return an MLS result (such as plaintext) to the caller.
 #[derive(Debug, PartialEq, Eq)]
-enum DeliveryOutcome<T> {
+pub(crate) enum DeliveryOutcome<T> {
     Applied { applied_through: u64, value: T },
     Duplicate { applied_through: u64 },
     Blocked { expected: u64, received: u64 },
 }
 
-enum Winner<'a> {
+pub(crate) enum Winner<'a> {
     Own(&'a [u8]),
     Peer(&'a [u8]),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Checkpoint {
+pub(crate) enum Checkpoint {
     AfterMls,
     BeforeCommit,
     BeforeAck,
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        fs,
-        path::PathBuf,
-        sync::atomic::{AtomicU64, Ordering},
-    };
-
-    struct Database(PathBuf);
+    use crate::run_directory::RunDirectory as Database;
 
     impl Database {
-        fn new() -> Result<Self> {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let mut options = fs::DirBuilder::new();
-            #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut options, 0o700);
-            loop {
-                let directory = std::env::temp_dir().join(format!(
-                    "mls-actor-test-{}-{}",
-                    std::process::id(),
-                    NEXT.fetch_add(1, Ordering::Relaxed)
-                ));
-                match options.create(&directory) {
-                    Ok(()) => return Ok(Self(directory)),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
-
         fn open(&self) -> Result<ActorStore> {
             ActorStore::open(&self.0.join("actor.sqlite"))
-        }
-    }
-
-    impl Drop for Database {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
 

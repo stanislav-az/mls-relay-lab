@@ -11,18 +11,20 @@ fn prepare_add(f: &Fixture, charlie: &Actor) -> Result<Candidate> {
     f.db.open()?
         .prepare(&f.group_id, "add-charlie", Device::Bob, |bob| {
             let add = bob.prepare_add(charlie.key_package()?, charlie.credential())?;
-            Ok(Change::Add {
-                joiner: Device::Charlie,
-                welcome: add.welcome,
-            })
+            Ok((
+                add.commit,
+                Change::Add {
+                    joiner: Device::Charlie,
+                    welcome: add.welcome,
+                },
+            ))
         })
 }
 
 fn prepare_update(f: &Fixture) -> Result<Candidate> {
     f.db.open()?
         .prepare(&f.group_id, "update-bob", Device::Bob, |bob| {
-            bob.prepare_self_update()?;
-            Ok(Change::SelfUpdate)
+            Ok((bob.prepare_self_update()?, Change::SelfUpdate))
         })
 }
 
@@ -79,8 +81,12 @@ fn pending_remove_survives_reopen() -> Result<()> {
     let candidate =
         f.db.open()?
             .prepare(&f.group_id, "remove-alice", Device::Bob, |bob| {
-                bob.prepare_remove(f.alice.credential())?;
-                Ok(Change::Remove(Device::Alice))
+                Ok((
+                    bob.prepare_remove(f.alice.credential())?
+                        .as_commit()
+                        .to_vec(),
+                    Change::Remove(Device::Alice),
+                ))
             })?;
     assert_pending(&f, "remove-alice", &candidate)?;
     f.db.open()?
@@ -198,8 +204,7 @@ fn failed_submission_insert_rolls_back_staging() -> Result<()> {
         BEGIN SELECT RAISE(ABORT, 'submission insert failed'); END;",
     )?;
     let result = store.prepare(&f.group_id, "update-bob", Device::Bob, |bob| {
-        bob.prepare_self_update()?;
-        Ok(Change::SelfUpdate)
+        Ok((bob.prepare_self_update()?, Change::SelfUpdate))
     });
     let error = result.err().expect("expected failed insert");
     assert_eq!(

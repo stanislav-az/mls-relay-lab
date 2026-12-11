@@ -1,27 +1,38 @@
 //! Scripted delivery for one group. Submission order is deterministic,
 //! while keys and ciphertexts still use the provider's randomness.
 
-use crate::actor::{Actor, ActorError};
+use crate::actor::ActorError;
+use crate::actor::storage::{ActorStore, DeliveryOutcome, Winner};
 use crate::relay::{
     Accepted, Candidate, Change,
     Device::{self, *},
     Rejection, Relay,
 };
+use crate::run_directory::RunDirectory;
+use openmls::prelude::{CredentialWithKey, GroupId};
+use std::path::Path;
 
 type ScenarioResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// Each attempt consumes a new KeyPackage, including the losing attempt.
-fn invite(alice: &mut Actor, joiner: Device, actor: &Actor) -> ScenarioResult<Candidate> {
-    let base_epoch = alice.group()?.epoch().as_u64();
-    let add = alice.prepare_add(actor.key_package()?, actor.credential())?;
-    Ok(Candidate {
-        sender: Alice,
-        base_epoch,
-        commit: add.commit,
-        change: Change::Add {
-            joiner,
-            welcome: add.welcome,
-        },
+fn invite(
+    alice: &mut ActorStore,
+    group: &GroupId,
+    submission_id: &str,
+    joiner: Device,
+    actor: &mut ActorStore,
+    credential: &CredentialWithKey,
+) -> ScenarioResult<Candidate> {
+    let package = actor.local(group, |actor| actor.key_package())?;
+    alice.prepare(group, submission_id, Alice, |alice| {
+        let add = alice.prepare_add(package, credential)?;
+        Ok((
+            add.commit,
+            Change::Add {
+                joiner,
+                welcome: add.welcome,
+            },
+        ))
     })
 }
 
@@ -52,150 +63,236 @@ fn welcome(accepted: &Accepted, expected: Device) -> ScenarioResult<&[u8]> {
     }
 }
 
-/// Compare authenticators locally so the trace never exposes their values.
-fn check_epoch(
-    reference: &Actor,
-    peers: &[&Actor],
-    epoch: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let group = reference.group()?;
-    if !group.is_active()
-        || group.epoch().as_u64() != epoch
-        || group.members().count() != peers.len() + 1
-    {
-        return Err("unexpected group state".into());
+/// Only first deliveries should be applied at the scripted positions.
+fn applied<T>(outcome: DeliveryOutcome<T>) -> ScenarioResult<T> {
+    match outcome {
+        DeliveryOutcome::Applied { value, .. } => Ok(value),
+        DeliveryOutcome::Duplicate { .. } => Err("unexpected duplicate in script".into()),
+        DeliveryOutcome::Blocked { .. } => Err("unexpected inbox gap in script".into()),
     }
-    for peer in peers {
-        let other = peer.group()?;
-        if !other.is_active()
-            || other.group_id() != group.group_id()
-            || other.epoch() != group.epoch()
-            || other.epoch_authenticator().as_slice() != group.epoch_authenticator().as_slice()
-        {
-            return Err("active members disagree on group state".into());
-        }
+}
+
+fn commit(
+    store: &mut ActorStore,
+    group: &GroupId,
+    position: u64,
+    winner: Winner<'_>,
+) -> ScenarioResult {
+    applied(store.apply_winner(group, position, winner, |_| Ok(()))?)
+}
+
+fn join(
+    store: &mut ActorStore,
+    group: &GroupId,
+    message: &[u8],
+    inviter: &CredentialWithKey,
+) -> ScenarioResult {
+    applied(store.apply(
+        group,
+        1,
+        |actor| Ok(actor.join(message, group, inviter)?),
+        |_| Ok(()),
+    )?)
+}
+
+fn read_message(
+    store: &mut ActorStore,
+    group: &GroupId,
+    position: u64,
+    ciphertext: &[u8],
+    expected: &[u8],
+) -> ScenarioResult {
+    let plaintext = applied(store.apply(
+        group,
+        position,
+        |actor| Ok(actor.decrypt(ciphertext)?),
+        |_| Ok(()),
+    )?)?;
+    if plaintext != expected {
+        return Err("decrypted message differs from original".into());
     }
     Ok(())
 }
 
+/// These probes deliver ciphertext outside the inbox to check MLS rejection.
+fn expect_rejection(store: &mut ActorStore, group: &GroupId, ciphertext: &[u8]) -> ScenarioResult {
+    match store.local(group, |actor| actor.decrypt(ciphertext)) {
+        Err(err) if matches!(err.downcast_ref::<ActorError>(), Some(ActorError::Mls(_))) => Ok(()),
+        _ => Err("expected MLS to reject ciphertext".into()),
+    }
+}
+
+fn check_epoch(group_id: &GroupId, epoch: u64, actors: &mut [&mut ActorStore]) -> ScenarioResult {
+    let mut reference = None;
+    let size = actors.len();
+    for store in actors {
+        let (valid, authenticator) = store.local(group_id, |actor| {
+            let group = actor.group()?;
+            Ok((
+                group.is_active()
+                    && group.epoch().as_u64() == epoch
+                    && group.members().count() == size,
+                group.epoch_authenticator().as_slice().to_vec(),
+            ))
+        })?;
+        if !valid
+            || reference
+                .as_ref()
+                .is_some_and(|expected| expected != &authenticator)
+        {
+            return Err("active members disagree on group state".into());
+        }
+        reference = Some(authenticator);
+    }
+    Ok(())
+}
+
+fn create_actor(directory: &Path, name: &str) -> ScenarioResult<ActorStore> {
+    let mut store = ActorStore::open(&directory.join(format!("{name}.sqlite")))?;
+    store.create_identity(name)?;
+    Ok(store)
+}
+
 pub(crate) fn run() -> ScenarioResult {
-    let mut alice = Actor::new("alice")?;
-    let mut bob = Actor::new("bob")?;
+    let directory = RunDirectory::new()?;
+    run_in(&directory.0).map(|_| ())
+}
+
+/// One fresh database per device. The scripted positions are per recipient.
+fn run_in(directory: &Path) -> ScenarioResult<GroupId> {
+    let mut alice = create_actor(directory, "alice")?;
+    let mut bob = create_actor(directory, "bob")?;
+    let mut charlie = create_actor(directory, "charlie")?;
     let group = alice.create_group()?;
-    let group_id = group.group_id().clone();
-    println!(
-        "Alice created a group at epoch {} with {} member.",
-        group.epoch().as_u64(),
-        group.members().count()
-    );
+    alice = alice.reopen()?;
+    check_epoch(&group, 0, &mut [&mut alice])?;
+    let alice_id = alice.local(&group, |a| Ok(a.credential().clone()))?;
+    let bob_id = bob.local(&group, |a| Ok(a.credential().clone()))?;
+    let charlie_id = charlie.local(&group, |a| Ok(a.credential().clone()))?;
+    println!("Alice created a group at epoch 0 with one member.");
 
     let mut relay = Relay::new(Alice);
-    let add = admit(&mut relay, invite(&mut alice, Bob, &bob)?, &[Alice])?;
-    alice.apply_own_commit(&add.commit)?;
-    bob.join(welcome(&add, Bob)?, &group_id, alice.credential())?;
-    check_epoch(&alice, &[&bob], 1)?;
-    println!("Bob joined at epoch 1.");
+    let add = admit(
+        &mut relay,
+        invite(&mut alice, &group, "add-bob", Bob, &mut bob, &bob_id)?,
+        &[Alice],
+    )?;
+    commit(&mut alice, &group, 1, Winner::Own(&add.commit))?;
+    join(&mut bob, &group, welcome(&add, Bob)?, &alice_id)?;
+    check_epoch(&group, 1, &mut [&mut alice, &mut bob])?;
+    let first = alice.local(&group, |a| a.encrypt(b"Hello, Bob!"))?;
+    read_message(&mut bob, &group, 2, &first, b"Hello, Bob!")?;
+    println!("Bob joined at epoch 1 and decrypted Alice's message.");
 
-    let plaintext = b"Hello, Bob!";
-    let ciphertext = alice.encrypt(plaintext)?;
-    if bob.decrypt(&ciphertext)? != plaintext.as_slice() {
-        return Err("decrypted message differs from the original".into());
-    }
-    println!("Bob decrypted Alice's message.");
-
-    let mut charlie = Actor::new("charlie")?;
-    // Barrier: both candidates exist before either reaches the relay.
-    let first_add = invite(&mut alice, Charlie, &charlie)?;
-    let update = Candidate {
-        sender: Bob,
-        base_epoch: bob.group()?.epoch().as_u64(),
-        commit: bob.prepare_self_update()?,
-        change: Change::SelfUpdate,
-    };
-    check_epoch(&alice, &[&bob], 1)?;
+    let first_add = invite(
+        &mut alice,
+        &group,
+        "first-add-charlie",
+        Charlie,
+        &mut charlie,
+        &charlie_id,
+    )?;
+    let update = bob.prepare(&group, "bob-update", Bob, |b| {
+        Ok((b.prepare_self_update()?, Change::SelfUpdate))
+    })?;
     let winner = admit(&mut relay, update, &[Alice, Bob])?;
     if !matches!(relay.submit(first_add), Err(Rejection::Stale))
         || relay.epoch != 2
         || winner.welcome.is_some()
     {
-        return Err("expected only Bob's self-update to win".into());
+        return Err("expected Bob's self-update to win".into());
     }
-    check_epoch(&alice, &[&bob], 1)?;
-    println!("Relay advanced to epoch 2. Bob won and Alice's epoch 1 Add was stale.");
-
-    alice.discard_pending_commit()?;
-    bob.apply_own_commit(&winner.commit)?;
-    alice.apply_commit(&winner.commit)?;
-    check_epoch(&alice, &[&bob], 2)?;
-    if !matches!(charlie.group(), Err(ActorError::NotJoined)) {
+    alice = alice.reopen()?;
+    bob = bob.reopen()?;
+    check_epoch(&group, 1, &mut [&mut alice, &mut bob])?;
+    commit(&mut bob, &group, 3, Winner::Own(&winner.commit))?;
+    commit(&mut alice, &group, 2, Winner::Peer(&winner.commit))?;
+    bob = bob.reopen()?;
+    check_epoch(&group, 2, &mut [&mut alice, &mut bob])?;
+    if !charlie.local(&group, |c| {
+        Ok(matches!(c.group(), Err(ActorError::NotJoined)))
+    })? {
         return Err("Charlie joined from a losing Add".into());
     }
-    let message = bob.encrypt(b"After the update")?;
-    if alice.decrypt(&message)?.as_slice() != b"After the update" {
-        return Err("epoch 2 message mismatch".into());
-    }
-    println!("Alice and Bob converged at epoch 2. Charlie received no Welcome.");
+    let message = bob.local(&group, |b| b.encrypt(b"After the update"))?;
+    read_message(&mut alice, &group, 3, &message, b"After the update")?;
+    println!(
+        "Bob recovered his winning self-update. Alice discarded her stale Add and reached epoch 2."
+    );
 
-    let retry = invite(&mut alice, Charlie, &charlie)?;
+    let retry = invite(
+        &mut alice,
+        &group,
+        "retry-add-charlie",
+        Charlie,
+        &mut charlie,
+        &charlie_id,
+    )?;
     let add = admit(&mut relay, retry, &[Alice, Bob])?;
-    alice.apply_own_commit(&add.commit)?;
-    bob.apply_commit(&add.commit)?;
-    charlie.join(welcome(&add, Charlie)?, &group_id, alice.credential())?;
-    check_epoch(&alice, &[&bob, &charlie], 3)?;
-    if !matches!(charlie.decrypt(&ciphertext), Err(ActorError::Mls(_))) {
-        return Err("expected OpenMLS to reject the pre-join message".into());
-    }
-    println!("Charlie joined at epoch 3 and could not decrypt the epoch 1 message.");
-
+    commit(&mut alice, &group, 4, Winner::Own(&add.commit))?;
+    commit(&mut bob, &group, 4, Winner::Peer(&add.commit))?;
+    charlie = charlie.reopen()?;
+    join(&mut charlie, &group, welcome(&add, Charlie)?, &alice_id)?;
+    check_epoch(&group, 3, &mut [&mut alice, &mut bob, &mut charlie])?;
+    expect_rejection(&mut charlie, &group, &first)?;
     let greeting = b"Hello, Bob and Charlie!";
-    let current = alice.encrypt(greeting)?;
-    if bob.decrypt(&current)? != greeting.as_slice()
-        || charlie.decrypt(&current)? != greeting.as_slice()
-    {
-        return Err("epoch 3 message mismatch".into());
-    }
-    println!("Bob and Charlie decrypted the epoch 3 message.");
+    let current = alice.local(&group, |a| a.encrypt(greeting))?;
+    read_message(&mut bob, &group, 5, &current, greeting)?;
+    read_message(&mut charlie, &group, 2, &current, greeting)?;
+    println!(
+        "Charlie joined at epoch 3 using his persisted KeyPackage and decrypted current data."
+    );
 
-    // Delay Charlie's Commit so the probe exercises his old MLS state.
-    let removal = Candidate {
-        sender: Alice,
-        base_epoch: alice.group()?.epoch().as_u64(),
-        commit: alice
-            .prepare_remove(charlie.credential())?
-            .as_commit()
-            .to_vec(),
-        change: Change::Remove(Charlie),
-    };
+    let removal = alice.prepare(&group, "remove-charlie", Alice, |a| {
+        Ok((
+            a.prepare_remove(&charlie_id)?.as_commit().to_vec(),
+            Change::Remove(Charlie),
+        ))
+    })?;
     let remove = admit(&mut relay, removal, &[Alice, Bob, Charlie])?;
-    alice.apply_own_commit(&remove.commit)?;
-    bob.apply_commit(&remove.commit)?;
-    check_epoch(&alice, &[&bob], 4)?;
+    commit(&mut alice, &group, 5, Winner::Own(&remove.commit))?;
+    commit(&mut bob, &group, 6, Winner::Peer(&remove.commit))?;
+    check_epoch(&group, 4, &mut [&mut alice, &mut bob])?;
     let farewell = b"Just us again, Bob.";
-    let fresh = alice.encrypt(farewell)?;
-    if bob.decrypt(&fresh)? != farewell.as_slice() {
-        return Err("epoch 4 message mismatch".into());
+    let fresh = alice.local(&group, |a| a.encrypt(farewell))?;
+    read_message(&mut bob, &group, 7, &fresh, farewell)?;
+    if charlie.local(&group, |c| Ok(c.group()?.epoch().as_u64()))? != 3 {
+        return Err("expected Charlie to lag at epoch 3".into());
     }
-    if charlie.group()?.epoch().as_u64() != 3
-        || !matches!(charlie.decrypt(&fresh), Err(ActorError::Mls(_)))
+    expect_rejection(&mut charlie, &group, &fresh)?;
+    commit(&mut charlie, &group, 3, Winner::Peer(&remove.commit))?;
+    charlie = charlie.reopen()?;
+    if charlie.applied_through(&group)? != 3
+        || !charlie.local(&group, |c| {
+            Ok(matches!(c.group(), Err(ActorError::NotJoined)))
+        })?
     {
-        return Err("expected Charlie's epoch 3 state to reject the epoch 4 message".into());
+        return Err("Charlie's removal did not survive reopening".into());
     }
-    println!("Bob decrypted the epoch 4 message. Charlie's old state could not.");
-
-    charlie.apply_commit(&remove.commit)?;
-    if !matches!(charlie.group(), Err(ActorError::NotJoined)) {
-        return Err("Charlie retained a session after removal".into());
-    }
-    println!("Charlie processed his removal and retired his session.");
-
-    Ok(())
+    println!("Alice and Bob reached epoch 4. Charlie recovered his removal and inbox position 3.");
+    Ok(group)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
-    fn stale_add_retries_after_self_update_and_charlie_joins_then_leaves() -> super::ScenarioResult
-    {
-        super::run()
+    fn scenario_recovers_all_three_devices_from_sqlite() -> ScenarioResult {
+        let directory = RunDirectory::new()?;
+        let group = run_in(&directory.0)?;
+        let mut alice = ActorStore::open(&directory.0.join("alice.sqlite"))?;
+        let mut bob = ActorStore::open(&directory.0.join("bob.sqlite"))?;
+        let mut charlie = ActorStore::open(&directory.0.join("charlie.sqlite"))?;
+        check_epoch(&group, 4, &mut [&mut alice, &mut bob])?;
+        assert_eq!(alice.applied_through(&group)?, 5);
+        assert_eq!(bob.applied_through(&group)?, 7);
+        assert_eq!(charlie.applied_through(&group)?, 3);
+        assert!(charlie.local(&group, |c| Ok(matches!(
+            c.group(),
+            Err(ActorError::NotJoined)
+        )))?);
+        let fresh = bob.local(&group, |b| b.encrypt(b"after recovery"))?;
+        read_message(&mut alice, &group, 6, &fresh, b"after recovery")
     }
 }

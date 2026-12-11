@@ -3,8 +3,9 @@
 
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) enum Device {
     Alice,
     Bob,
@@ -12,14 +13,14 @@ pub(crate) enum Device {
 }
 
 /// Keep an Add's Welcome attached to its candidate until admission.
-#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize, PartialEq))]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 pub(crate) enum Change {
     Add { joiner: Device, welcome: Vec<u8> },
     Remove(Device),
     SelfUpdate,
 }
 
-#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize, PartialEq))]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 pub(crate) struct Candidate {
     pub sender: Device,
     pub base_epoch: u64,

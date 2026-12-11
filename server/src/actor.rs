@@ -15,8 +15,7 @@
 //! Keep plaintext, wire messages, and epoch authenticators out of logs and
 //! debugger responses. Report only the outcomes of local checks.
 
-#[cfg(test)]
-mod storage;
+pub(crate) mod storage;
 
 use std::error::Error;
 use std::fmt;
@@ -178,6 +177,7 @@ pub(crate) struct Actor<P = OpenMlsRustCrypto> {
     membership: Membership,
 }
 
+#[cfg(test)]
 impl Actor {
     /// Creates an unjoined actor with a fresh signing key and UTF-8 basic credential.
     /// Fails if the signing key cannot be generated or stored.
