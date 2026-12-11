@@ -67,6 +67,8 @@ To tolerate reordered arrivals, actors apply only the next inbox position. An ah
 
 ## Persistence and recovery
 
+The actor store commits OpenMLS changes and inbox progress on one SQLite connection. The storage decision also describes a future SQLx integration. [ADR 0003](decisions/0003-actor-storage.md)
+
 SQLite is the first durable store. The relay needs group projections, immutable accepted envelopes, terminal submission outcomes, recipient inbox rows, and trace events. Treat pending inbox rows as the durable outbox. Write admission events in the same transaction as their state change and publish them after commit. On restart, resume unacknowledged inbox rows from SQLite. A crash before commit exposes none of the proposed writes. A crash after commit and before response or delivery leaves the original outcome and deliveries available. Keep trace history for the lifetime of a lab run.
 
 A submission ID is scoped to the group and sender. Look up a prior outcome before evaluating the current epoch. Identical retries return that outcome and allocate no new deliveries. An existing ID presented with a different epoch, target, or payload returns an idempotency conflict. Persist both accepted and terminal stale outcomes. Retry transient storage failures with the same submission ID.

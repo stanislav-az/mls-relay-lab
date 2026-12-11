@@ -25,4 +25,4 @@ OpenMLS holds the staged cryptographic change. The session keeps a copy of the s
 
 The actor must keep its submission state synchronized with OpenMLS. A second Add or a mismatched echo leaves the original candidate pending. A successful merge clears it. Callers can distinguish these cases through `ActorError` variants such as `CommitAlreadyPending`, `CommitMismatch`, and `NoPendingCommit`. Provider and wire-format failures retain their underlying errors for diagnosis.
 
-The current in-memory flow retains only the Commit bytes in the session. When relay retries are implemented, the actor will also need the original submission ID, routing metadata, and matching Welcome to retry an Add after an unknown outcome. See [ADR 0001](0001-single-ordering-authority.md) for admission and recovery rules.
+The session retains the Commit bytes for echo matching. The actor store also persists the submission ID, routing metadata, and matching Welcome so the original request can be recovered after an unknown outcome. [ADR 0003](0003-actor-storage.md)
