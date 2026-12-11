@@ -29,7 +29,8 @@ fn prepare_update(f: &Fixture) -> Result<Candidate> {
 fn assert_pending(f: &Fixture, id: &str, candidate: &Candidate) -> Result<()> {
     let mut store = f.db.open()?;
     let tx = store.0.transaction()?;
-    let (bob, cursor) = ActorStore::load(&tx, &f.group_id)?;
+    let bob = ActorStore::load(&tx, &f.group_id)?;
+    let cursor = ActorStore::cursor(&tx, &f.group_id)?;
     assert_eq!(cursor, 1);
     assert_eq!(bob.group()?.epoch().as_u64(), 1);
     assert_eq!(bob.group()?.members().count(), 2);
@@ -43,7 +44,8 @@ fn assert_pending(f: &Fixture, id: &str, candidate: &Candidate) -> Result<()> {
 fn assert_resolved(f: &Fixture, peer: &Actor) -> Result<()> {
     let mut store = f.db.open()?;
     let tx = store.0.transaction()?;
-    let (bob, cursor) = ActorStore::load(&tx, &f.group_id)?;
+    let bob = ActorStore::load(&tx, &f.group_id)?;
+    let cursor = ActorStore::cursor(&tx, &f.group_id)?;
     assert_eq!(cursor, 2);
     assert_eq!(bob.group()?.epoch().as_u64(), 2);
     assert!(bob.group()?.pending_commit().is_none());
@@ -87,7 +89,8 @@ fn pending_remove_survives_reopen() -> Result<()> {
     assert!(matches!(f.alice.group(), Err(ActorError::NotJoined)));
     let mut store = f.db.open()?;
     let tx = store.0.transaction()?;
-    let (bob, cursor) = ActorStore::load(&tx, &f.group_id)?;
+    let bob = ActorStore::load(&tx, &f.group_id)?;
+    let cursor = ActorStore::cursor(&tx, &f.group_id)?;
     assert_eq!(cursor, 2);
     assert_eq!(bob.group()?.epoch().as_u64(), 2);
     assert_eq!(bob.group()?.members().count(), 1);

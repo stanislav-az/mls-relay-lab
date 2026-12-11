@@ -431,6 +431,10 @@ where
         if session.group.is_active() {
             session.submission = SubmissionState::Ready;
         } else {
+            session
+                .group
+                .delete(self.provider.storage())
+                .map_err(ActorError::mls)?;
             self.membership = Membership::Unjoined;
         }
         Ok(())

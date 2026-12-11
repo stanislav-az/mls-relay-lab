@@ -107,25 +107,23 @@ impl ActorStore {
         })
     }
 
-    /// The caller supplies the scenario group ID. A registered inbox identifies
-    /// an established group in this experiment, which covers active members.
-    fn load<'tx>(
-        tx: &'tx Transaction<'_>,
-        group_id: &GroupId,
-    ) -> Result<(Actor<Provider<'tx>>, u64)> {
-        let provider = Provider::new(tx);
-        let identity = Self::identity(tx, &provider)?;
-        let cursor: Option<u64> = tx
+    /// Progress survives retirement of the group. A new inbox starts at zero.
+    fn cursor(tx: &Transaction<'_>, group_id: &GroupId) -> Result<u64> {
+        Ok(tx
             .query_row(
                 "SELECT position FROM inbox_progress WHERE group_id = ?1",
                 [group_id.as_slice()],
                 |row| row.get(0),
             )
-            .optional()?;
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    fn load<'tx>(tx: &'tx Transaction<'_>, group_id: &GroupId) -> Result<Actor<Provider<'tx>>> {
+        let provider = Provider::new(tx);
+        let identity = Self::identity(tx, &provider)?;
         let mut membership = Membership::Unjoined;
-        if cursor.is_some() {
-            let group =
-                MlsGroup::load(provider.storage(), group_id)?.ok_or("missing persisted group")?;
+        if let Some(group) = MlsGroup::load(provider.storage(), group_id)? {
             if !group.is_active() {
                 return Err("experiment expects an active group".into());
             }
@@ -142,14 +140,11 @@ impl ActorStore {
             };
             membership = Membership::Member(Box::new(GroupSession { group, submission }));
         }
-        Ok((
-            Actor {
-                provider,
-                identity,
-                membership,
-            },
-            cursor.unwrap_or(0),
-        ))
+        Ok(Actor {
+            provider,
+            identity,
+            membership,
+        })
     }
 
     /// Recover the original request when the outcome is still unknown.
@@ -176,7 +171,7 @@ impl ActorStore {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (mut actor, _) = Self::load(&tx, group_id)?;
+        let mut actor = Self::load(&tx, group_id)?;
         let base_epoch = actor.group()?.epoch().as_u64();
         let change = operation(&mut actor)?;
         let session = actor.membership.session_mut()?;
@@ -205,7 +200,7 @@ impl ActorStore {
         position: u64,
         winner: Winner<'_>,
         checkpoint: impl Fn(Checkpoint) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<DeliveryOutcome<()>> {
         self.apply(
             group_id,
             position,
@@ -233,22 +228,40 @@ impl ActorStore {
         position: u64,
         operation: impl FnOnce(&mut Actor<Provider<'_>>) -> Result<T>,
         checkpoint: impl Fn(Checkpoint) -> Result<()>,
-    ) -> Result<T> {
+    ) -> Result<DeliveryOutcome<T>> {
+        if position == 0 {
+            return Err("inbox positions start at one".into());
+        }
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (mut actor, cursor) = Self::load(&tx, group_id)?;
-        if cursor.checked_add(1) != Some(position) {
-            return Err("expected the next inbox position".into());
+        let cursor = Self::cursor(&tx, group_id)?;
+        if position <= cursor {
+            return Ok(DeliveryOutcome::Duplicate {
+                applied_through: cursor,
+            });
         }
+        let expected = cursor + 1; // position > cursor, so the successor fits.
+        if position != expected {
+            return Ok(DeliveryOutcome::Blocked {
+                expected,
+                received: position,
+            });
+        }
+        let mut actor = Self::load(&tx, group_id)?;
+        let was_member = matches!(actor.membership, Membership::Member(_));
         let result = operation(&mut actor)?;
-        if actor.group()?.group_id() != group_id {
-            return Err("delivery group mismatch".into());
-        }
-        if matches!(
-            actor.membership.session_mut()?.submission,
-            SubmissionState::Ready
-        ) {
+        let clear_pending = match &actor.membership {
+            Membership::Member(session) => {
+                if session.group.group_id() != group_id {
+                    return Err("delivery group mismatch".into());
+                }
+                matches!(session.submission, SubmissionState::Ready)
+            }
+            Membership::Unjoined if was_member => true, // Applied our removal.
+            Membership::Unjoined => return Err("delivery did not establish membership".into()),
+        };
+        if clear_pending {
             tx.execute(
                 "DELETE FROM pending_submission WHERE group_id = ?1",
                 [group_id.as_slice()],
@@ -264,8 +277,20 @@ impl ActorStore {
         checkpoint(Checkpoint::BeforeCommit)?;
         tx.commit()?;
         checkpoint(Checkpoint::BeforeAck)?;
-        Ok(result)
+        Ok(DeliveryOutcome::Applied {
+            applied_through: position,
+            value: result,
+        })
     }
+}
+
+/// Applied and Duplicate both acknowledge the durable prefix. Only an applied
+/// delivery can return an MLS result (such as plaintext) to the caller.
+#[derive(Debug, PartialEq, Eq)]
+enum DeliveryOutcome<T> {
+    Applied { applied_through: u64, value: T },
+    Duplicate { applied_through: u64 },
+    Blocked { expected: u64, received: u64 },
 }
 
 enum Winner<'a> {
@@ -337,7 +362,7 @@ mod tests {
             let mut store = db.open()?;
             store.create_identity("bob")?;
             let tx = store.0.transaction()?;
-            let (bob, _) = ActorStore::load(&tx, &group_id)?;
+            let bob = ActorStore::load(&tx, &group_id)?;
             let bob_credential = bob.credential().clone();
             let package = bob.key_package()?;
             tx.commit()?;
@@ -356,7 +381,7 @@ mod tests {
             &self,
             store: &mut ActorStore,
             checkpoint: impl Fn(Checkpoint) -> Result<()>,
-        ) -> Result<()> {
+        ) -> Result<DeliveryOutcome<()>> {
             store.apply(
                 &self.group_id,
                 1,
@@ -415,7 +440,8 @@ mod tests {
 
         let mut store = db.open()?;
         let tx = store.0.transaction()?;
-        let (alice, cursor) = ActorStore::load(&tx, &group_id)?;
+        let alice = ActorStore::load(&tx, &group_id)?;
+        let cursor = ActorStore::cursor(&tx, &group_id)?;
         assert_eq!(cursor, 0);
         assert!(alice.credential() == &credential);
         assert_eq!(alice.group()?.epoch().as_u64(), 0);
@@ -439,7 +465,8 @@ mod tests {
         drop(reopened);
         let mut reopened = f.db.open()?;
         let tx = reopened.0.transaction()?;
-        let (mut bob, cursor) = ActorStore::load(&tx, &f.group_id)?;
+        let mut bob = ActorStore::load(&tx, &f.group_id)?;
+        let cursor = ActorStore::cursor(&tx, &f.group_id)?;
         assert_eq!(cursor, 1);
         assert!(bob.credential() == &f.bob_credential);
         assert_eq!(bob.group()?.members().count(), 2);
@@ -492,7 +519,9 @@ mod tests {
                 |bob| Ok(bob.decrypt(&ciphertext)?),
                 |_| Ok(()),
             )?;
-            assert!(plaintext == b"at epoch two");
+            assert!(
+                matches!(plaintext, DeliveryOutcome::Applied { applied_through: 3, value } if value == b"at epoch two")
+            );
         }
         Ok(())
     }
@@ -521,10 +550,11 @@ mod tests {
         let mut reopened = f.db.open()?;
         assert_eq!(f.state(&mut reopened)?, (Some(1), Some(1)));
         assert!(
-            reopened.apply(&f.group_id, 2, decrypt, |_| Ok(()))? == b"retry identical ciphertext"
+            matches!(reopened.apply(&f.group_id, 2, decrypt, |_| Ok(()))?, DeliveryOutcome::Applied { applied_through: 2, value } if value == b"retry identical ciphertext")
         );
         assert_eq!(f.state(&mut f.db.open()?)?, (Some(1), Some(2)));
         Ok(())
     }
+    mod inbox;
     mod pending;
 }
