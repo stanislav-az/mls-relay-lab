@@ -458,7 +458,10 @@ where
         };
         let staged = StagedWelcome::new_from_welcome(
             &self.provider,
-            &MlsGroupJoinConfig::default(),
+            // Joined members can also author self-contained Welcomes.
+            &MlsGroupJoinConfig::builder()
+                .use_ratchet_tree_extension(true)
+                .build(),
             welcome,
             None,
         )

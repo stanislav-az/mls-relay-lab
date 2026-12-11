@@ -7,7 +7,7 @@ The [architecture](architecture.md) defines the delivery contract. Implement the
 - [x] In `server/`, create a deterministic **scenario** with Alice, Bob, and Charlie. Each actor has its own OpenMLS provider state and a fixture credential binding. Keep cryptographic randomness under the library's provider.
 - [x] Starting with Alice, add Bob through his KeyPackage and Welcome, exchange encrypted application data, add Charlie, then remove him. Add a self-update Commit for the race scenario.
 - [x] Prove that the active actors agree on their epoch and epoch authenticator after each transition and can decrypt application data. Show that Charlie lacks earlier group state on join and cannot decrypt fresh application data created after his removal.
-- [ ] Spike actor-local OpenMLS storage within a transaction that also records the applied inbox position. Verify pending Commit merge and discard against the selected OpenMLS version before building the durable inbox.
+- [x] Spike actor-local OpenMLS storage within a transaction that also records the applied inbox position. Verify pending Commit merge and discard against the selected OpenMLS version before building the durable inbox.
 
 ## 2. Build the durable relay
 

@@ -2,6 +2,7 @@
 //! actors. These tests run the same MLS operations with a transaction-local actor.
 
 use super::*;
+use crate::relay::{Candidate, Change, Device};
 use openmls_rust_crypto::RustCrypto;
 use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -66,6 +67,9 @@ impl ActorStore {
              );
              CREATE TABLE IF NOT EXISTS inbox_progress (
                 group_id BLOB PRIMARY KEY NOT NULL, position INTEGER NOT NULL CHECK(position >= 0)
+             );
+             CREATE TABLE IF NOT EXISTS pending_submission (
+                group_id BLOB PRIMARY KEY NOT NULL, submission_id TEXT NOT NULL, candidate BLOB NOT NULL
              );",
         )?;
         Ok(Self(connection))
@@ -122,12 +126,21 @@ impl ActorStore {
         if cursor.is_some() {
             let group =
                 MlsGroup::load(provider.storage(), group_id)?.ok_or("missing persisted group")?;
-            if !group.is_active() || group.pending_commit().is_some() {
-                return Err(
-                    "experiment expects an active group without a pending submission".into(),
-                );
+            if !group.is_active() {
+                return Err("experiment expects an active group".into());
             }
-            membership.join(group);
+            let submission = match (group.pending_commit(), Self::pending(tx, group_id)?) {
+                (Some(_), Some((_, candidate)))
+                    if candidate.base_epoch == group.epoch().as_u64() =>
+                {
+                    SubmissionState::Pending {
+                        commit_bytes: candidate.commit,
+                    }
+                }
+                (None, None) => SubmissionState::Ready,
+                _ => return Err("inconsistent persisted pending submission".into()),
+            };
+            membership = Membership::Member(Box::new(GroupSession { group, submission }));
         }
         Ok((
             Actor {
@@ -137,6 +150,79 @@ impl ActorStore {
             },
             cursor.unwrap_or(0),
         ))
+    }
+
+    /// Recover the original request when the outcome is still unknown.
+    fn pending(connection: &Connection, group_id: &GroupId) -> Result<Option<(String, Candidate)>> {
+        let row: Option<(String, Vec<u8>)> = connection
+            .query_row(
+                "SELECT submission_id, candidate FROM pending_submission WHERE group_id = ?1",
+                [group_id.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(id, encoded)| Ok((id, serde_json::from_slice(&encoded)?)))
+            .transpose()
+    }
+
+    /// Preparing a submission writes both representations, leaving the applied cursor alone.
+    fn prepare(
+        &mut self,
+        group_id: &GroupId,
+        id: &str,
+        sender: Device,
+        operation: impl FnOnce(&mut Actor<Provider<'_>>) -> Result<Change>,
+    ) -> Result<Candidate> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (mut actor, _) = Self::load(&tx, group_id)?;
+        let base_epoch = actor.group()?.epoch().as_u64();
+        let change = operation(&mut actor)?;
+        let session = actor.membership.session_mut()?;
+        let SubmissionState::Pending { commit_bytes } = &session.submission else {
+            return Err("expected a staged Commit".into());
+        };
+        let candidate = Candidate {
+            sender,
+            base_epoch,
+            commit: commit_bytes.clone(),
+            change,
+        };
+        tx.execute(
+            "INSERT INTO pending_submission VALUES (?1, ?2, ?3)",
+            params![group_id.as_slice(), id, serde_json::to_vec(&candidate)?],
+        )?;
+        tx.commit()?;
+        Ok(candidate)
+    }
+
+    /// Process a confirmed winner. Discarding a losing candidate is part of the
+    /// same inbox transaction as authenticating and applying the peer's Commit.
+    fn apply_winner(
+        &mut self,
+        group_id: &GroupId,
+        position: u64,
+        winner: Winner<'_>,
+        checkpoint: impl Fn(Checkpoint) -> Result<()>,
+    ) -> Result<()> {
+        self.apply(
+            group_id,
+            position,
+            |actor| {
+                match winner {
+                    Winner::Own(echo) => actor.apply_own_commit(echo)?,
+                    Winner::Peer(commit) => {
+                        if actor.group()?.pending_commit().is_some() {
+                            actor.discard_pending_commit()?;
+                        }
+                        actor.apply_commit(commit)?;
+                    }
+                }
+                Ok(())
+            },
+            checkpoint,
+        )
     }
 
     /// Discard the working group on every exit. Only committed storage is
@@ -159,6 +245,15 @@ impl ActorStore {
         if actor.group()?.group_id() != group_id {
             return Err("delivery group mismatch".into());
         }
+        if matches!(
+            actor.membership.session_mut()?.submission,
+            SubmissionState::Ready
+        ) {
+            tx.execute(
+                "DELETE FROM pending_submission WHERE group_id = ?1",
+                [group_id.as_slice()],
+            )?;
+        }
         drop(actor);
         checkpoint(Checkpoint::AfterMls)?;
         tx.execute(
@@ -171,6 +266,11 @@ impl ActorStore {
         checkpoint(Checkpoint::BeforeAck)?;
         Ok(result)
     }
+}
+
+enum Winner<'a> {
+    Own(&'a [u8]),
+    Peer(&'a [u8]),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -426,4 +526,5 @@ mod tests {
         assert_eq!(f.state(&mut f.db.open()?)?, (Some(1), Some(2)));
         Ok(())
     }
+    mod pending;
 }
