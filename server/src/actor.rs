@@ -15,6 +15,9 @@
 //! Keep plaintext, wire messages, and epoch authenticators out of logs and
 //! debugger responses. Report only the outcomes of local checks.
 
+#[cfg(test)]
+mod storage;
+
 use std::error::Error;
 use std::fmt;
 
@@ -27,6 +30,7 @@ use openmls::prelude::{
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::OpenMlsProvider;
+use openmls_traits::storage::{CURRENT_VERSION, StorageProvider};
 
 /// Shared by all fixture actors for signing keys, KeyPackages, and groups.
 const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
@@ -116,7 +120,10 @@ struct Identity {
 
 impl Identity {
     /// Generates fresh signing keys and stores them in this device's provider.
-    fn new(name: &str, provider: &OpenMlsRustCrypto) -> Result<Self, ActorError> {
+    fn new<P: OpenMlsProvider>(name: &str, provider: &P) -> Result<Self, ActorError>
+    where
+        <P::StorageProvider as StorageProvider<CURRENT_VERSION>>::Error: 'static,
+    {
         let signer =
             SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).map_err(ActorError::mls)?;
         signer.store(provider.storage()).map_err(ActorError::mls)?;
@@ -164,9 +171,9 @@ enum SubmissionState {
 }
 
 /// A single device with its own identity and at most one local MLS group.
-pub(crate) struct Actor {
-    /// Actor-local cryptography, randomness, and in-memory key and group storage.
-    provider: OpenMlsRustCrypto,
+pub(crate) struct Actor<P = OpenMlsRustCrypto> {
+    /// Cryptography, randomness, and device-local storage.
+    provider: P,
     identity: Identity,
     membership: Membership,
 }
@@ -183,7 +190,12 @@ impl Actor {
             membership: Membership::Unjoined,
         })
     }
+}
 
+impl<P: OpenMlsProvider> Actor<P>
+where
+    <P::StorageProvider as StorageProvider<CURRENT_VERSION>>::Error: 'static,
+{
     /// Creates a group at epoch 0 with this actor as its sole member.
     /// Embeds the ratchet tree in future Welcomes so joiners can reconstruct
     /// the group from the Welcome and their local KeyPackage material.
