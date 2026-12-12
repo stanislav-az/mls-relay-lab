@@ -3,12 +3,12 @@
 
 use crate::actor::ActorError;
 use crate::actor::storage::{ActorStore, DeliveryOutcome, Winner};
-use crate::relay::{
-    Accepted, Candidate, Change,
-    Device::{self, *},
-    Rejection, Relay,
-};
+use crate::relay::{Accepted, Rejection, Relay};
 use crate::run_directory::RunDirectory;
+use crate::submission::{
+    Candidate, Change,
+    Device::{self, *},
+};
 use openmls::prelude::{CredentialWithKey, GroupId};
 use std::path::Path;
 

@@ -1,7 +1,7 @@
 //! File-backed actor storage. Each MLS operation uses a transaction-local actor.
 
 use super::*;
-use crate::relay::{Candidate, Change, Device};
+use crate::submission::{Candidate, Change, Device};
 use openmls_rust_crypto::RustCrypto;
 use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
