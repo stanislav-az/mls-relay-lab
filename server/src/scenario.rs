@@ -24,7 +24,7 @@ fn invite(
     credential: &CredentialWithKey,
 ) -> ScenarioResult<Candidate> {
     let package = actor.local(group, |actor| actor.key_package())?;
-    alice.prepare(group, submission_id, Alice, |alice| {
+    alice.prepare(group, submission_id, |alice| {
         let add = alice.prepare_add(package, credential)?;
         Ok((
             add.commit,
@@ -147,9 +147,10 @@ fn check_epoch(group_id: &GroupId, epoch: u64, actors: &mut [&mut ActorStore]) -
     Ok(())
 }
 
-fn create_actor(directory: &Path, name: &str) -> ScenarioResult<ActorStore> {
+fn create_actor(directory: &Path, device: Device) -> ScenarioResult<ActorStore> {
+    let name = device.identity_name();
     let mut store = ActorStore::open(&directory.join(format!("{name}.sqlite")))?;
-    store.create_identity(name)?;
+    store.create_identity(device)?;
     Ok(store)
 }
 
@@ -160,9 +161,9 @@ pub(crate) fn run() -> ScenarioResult {
 
 /// One fresh database per device. The scripted positions are per recipient.
 fn run_in(directory: &Path) -> ScenarioResult<GroupId> {
-    let mut alice = create_actor(directory, "alice")?;
-    let mut bob = create_actor(directory, "bob")?;
-    let mut charlie = create_actor(directory, "charlie")?;
+    let mut alice = create_actor(directory, Alice)?;
+    let mut bob = create_actor(directory, Bob)?;
+    let mut charlie = create_actor(directory, Charlie)?;
     let group = alice.create_group()?;
     alice = alice.reopen()?;
     check_epoch(&group, 0, &mut [&mut alice])?;
@@ -192,7 +193,7 @@ fn run_in(directory: &Path) -> ScenarioResult<GroupId> {
         &mut charlie,
         &charlie_id,
     )?;
-    let update = bob.prepare(&group, "bob-update", Bob, |b| {
+    let update = bob.prepare(&group, "bob-update", |b| {
         Ok((b.prepare_self_update()?, Change::SelfUpdate))
     })?;
     let winner = admit(&mut relay, update, &[Alice, Bob])?;
@@ -243,7 +244,7 @@ fn run_in(directory: &Path) -> ScenarioResult<GroupId> {
         "Charlie joined at epoch 3 using his persisted KeyPackage and decrypted current data."
     );
 
-    let removal = alice.prepare(&group, "remove-charlie", Alice, |a| {
+    let removal = alice.prepare(&group, "remove-charlie", |a| {
         Ok((
             a.prepare_remove(&charlie_id)?.as_commit().to_vec(),
             Change::Remove(Charlie),

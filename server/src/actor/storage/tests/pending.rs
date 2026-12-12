@@ -8,24 +8,22 @@ fn joined() -> Result<Fixture> {
 }
 
 fn prepare_add(f: &Fixture, charlie: &Actor) -> Result<Candidate> {
-    f.db.open()?
-        .prepare(&f.group_id, "add-charlie", Device::Bob, |bob| {
-            let add = bob.prepare_add(charlie.key_package()?, charlie.credential())?;
-            Ok((
-                add.commit,
-                Change::Add {
-                    joiner: Device::Charlie,
-                    welcome: add.welcome,
-                },
-            ))
-        })
+    f.db.open()?.prepare(&f.group_id, "add-charlie", |bob| {
+        let add = bob.prepare_add(charlie.key_package()?, charlie.credential())?;
+        Ok((
+            add.commit,
+            Change::Add {
+                joiner: Device::Charlie,
+                welcome: add.welcome,
+            },
+        ))
+    })
 }
 
 fn prepare_update(f: &Fixture) -> Result<Candidate> {
-    f.db.open()?
-        .prepare(&f.group_id, "update-bob", Device::Bob, |bob| {
-            Ok((bob.prepare_self_update()?, Change::SelfUpdate))
-        })
+    f.db.open()?.prepare(&f.group_id, "update-bob", |bob| {
+        Ok((bob.prepare_self_update()?, Change::SelfUpdate))
+    })
 }
 
 fn assert_pending(f: &Fixture, id: &str, candidate: &Candidate) -> Result<()> {
@@ -39,6 +37,7 @@ fn assert_pending(f: &Fixture, id: &str, candidate: &Candidate) -> Result<()> {
     assert!(bob.group()?.pending_commit().is_some());
     let saved = ActorStore::pending(&tx, &f.group_id)?.unwrap();
     assert_eq!(saved.0, id);
+    assert_eq!(saved.1.sender, Device::Bob);
     assert!(&saved.1 == candidate);
     Ok(())
 }
@@ -78,16 +77,14 @@ fn pending_add_survives_reopen() -> Result<()> {
 #[test]
 fn pending_remove_survives_reopen() -> Result<()> {
     let mut f = joined()?;
-    let candidate =
-        f.db.open()?
-            .prepare(&f.group_id, "remove-alice", Device::Bob, |bob| {
-                Ok((
-                    bob.prepare_remove(f.alice.credential())?
-                        .as_commit()
-                        .to_vec(),
-                    Change::Remove(Device::Alice),
-                ))
-            })?;
+    let candidate = f.db.open()?.prepare(&f.group_id, "remove-alice", |bob| {
+        Ok((
+            bob.prepare_remove(f.alice.credential())?
+                .as_commit()
+                .to_vec(),
+            Change::Remove(Device::Alice),
+        ))
+    })?;
     assert_pending(&f, "remove-alice", &candidate)?;
     f.db.open()?
         .apply_winner(&f.group_id, 2, Winner::Own(&candidate.commit), |_| Ok(()))?;
@@ -203,7 +200,7 @@ fn failed_submission_insert_rolls_back_staging() -> Result<()> {
         "CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON pending_submission
         BEGIN SELECT RAISE(ABORT, 'submission insert failed'); END;",
     )?;
-    let result = store.prepare(&f.group_id, "update-bob", Device::Bob, |bob| {
+    let result = store.prepare(&f.group_id, "update-bob", |bob| {
         Ok((bob.prepare_self_update()?, Change::SelfUpdate))
     });
     let error = result.err().expect("expected failed insert");

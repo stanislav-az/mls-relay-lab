@@ -9,6 +9,22 @@ pub(crate) enum Device {
     Charlie,
 }
 
+impl Device {
+    pub(crate) fn identity_name(self) -> &'static str {
+        match self {
+            Self::Alice => "alice",
+            Self::Bob => "bob",
+            Self::Charlie => "charlie",
+        }
+    }
+
+    pub(crate) fn from_identity(identity: &[u8]) -> Option<Self> {
+        [Self::Alice, Self::Bob, Self::Charlie]
+            .into_iter()
+            .find(|device| device.identity_name().as_bytes() == identity)
+    }
+}
+
 /// Keep an Add's Welcome attached to its candidate until admission.
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 pub(crate) enum Change {

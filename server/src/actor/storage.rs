@@ -74,7 +74,8 @@ impl ActorStore {
         Ok(Self(connection))
     }
 
-    pub(crate) fn create_identity(&mut self, name: &str) -> Result<()> {
+    pub(crate) fn create_identity(&mut self, device: Device) -> Result<()> {
+        let name = device.identity_name();
         let tx = self.0.transaction()?;
         let identity = Identity::new(name, &Provider::new(&tx))?;
         tx.execute(
@@ -215,13 +216,14 @@ impl ActorStore {
         &mut self,
         group_id: &GroupId,
         id: &str,
-        sender: Device,
         operation: impl FnOnce(&mut Actor<Provider<'_>>) -> Result<(Vec<u8>, Change)>,
     ) -> Result<Candidate> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut actor = Self::load(&tx, group_id)?;
+        let sender = Device::from_identity(actor.credential().credential.serialized_content())
+            .ok_or("unknown device in actor credential")?;
         let base_epoch = actor.group()?.epoch().as_u64();
         let (commit, change) = operation(&mut actor)?;
         let session = actor.membership.session_mut()?;
@@ -383,7 +385,7 @@ mod tests {
             let mut alice = Actor::new("alice")?;
             let group_id = alice.create_group()?.group_id().clone();
             let mut store = db.open()?;
-            store.create_identity("bob")?;
+            store.create_identity(Device::Bob)?;
             let tx = store.0.transaction()?;
             let bob = ActorStore::load(&tx, &group_id)?;
             let bob_credential = bob.credential().clone();
@@ -443,7 +445,7 @@ mod tests {
     fn creator_reopens_epoch_zero_group_and_signing_identity() -> Result<()> {
         let db = Database::new()?;
         let mut store = db.open()?;
-        store.create_identity("alice")?;
+        store.create_identity(Device::Alice)?;
         let tx = store.0.transaction()?;
         let provider = Provider::new(&tx);
         let identity = ActorStore::identity(&tx, &provider)?;
