@@ -198,7 +198,11 @@ impl ActorStore {
         })
     }
 
-    /// Recover the original request when the outcome is still unknown.
+    /// Submit or retry the exact request saved alongside the staged Commit.
+    pub(crate) fn pending_submission(&self, group_id: &GroupId) -> Result<(String, Candidate)> {
+        Self::pending(&self.0, group_id)?.ok_or_else(|| "no pending submission".into())
+    }
+
     fn pending(connection: &Connection, group_id: &GroupId) -> Result<Option<(String, Candidate)>> {
         let row: Option<(String, Vec<u8>)> = connection
             .query_row(

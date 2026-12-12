@@ -11,8 +11,9 @@ The [architecture](architecture.md) defines the delivery contract. Implement the
 
 ## 2. Build the durable relay
 
-- [ ] Implement admission, recipient queueing, retry receipts, and acknowledgments under the [ordering ADR](decisions/0001-single-ordering-authority.md).
-- [ ] Make the integration tests exercise the normal relay path against SQLite, with a controllable checkpoint immediately before commit and another after commit but before response or dispatch.
+- [x] Implement SQLite admission, recipient queueing, and retry receipts under the [ordering ADR](decisions/0001-single-ordering-authority.md).
+- [ ] Dispatch pending inbox rows independently per recipient, retry deliveries, and persist cumulative acknowledgments.
+- [x] Exercise the normal SQLite admission path with [reopen tests](../server/src/relay/tests.rs) at checkpoints immediately before commit and after commit but before response or dispatch.
 - [ ] Drive delay, drop, duplicate, reorder, and offline behavior with a logical clock. Choose scripted barriers for the documented demo so the same scenario produces the same event ordering. Keep cryptographic bytes and wall-clock timings out of comparisons.
 
 ## 3. Wire up the debugger

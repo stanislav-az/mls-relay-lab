@@ -1,14 +1,16 @@
 # MLS Relay Lab architecture
 
-**Status** · The Rust demo runs a scripted three-actor MLS scenario with SQLite-backed actors and an in-memory relay. Durable delivery, fault scheduling, the control API, and the browser debugger are planned.
+**Status** · The Rust demo runs a scripted three-actor MLS scenario with SQLite-backed actors, atomic relay admission, and durable recipient inboxes. Delivery retries, relay acknowledgments, fault scheduling, the control API, and the browser debugger are planned.
 
 ## Current implementation
 
-The [scenario driver](../server/src/scenario.rs) controls submission and delivery order. Each [actor](../server/src/actor.rs) has its own OpenMLS provider and a fixture credential bound to its signing key. Each run creates a private temporary directory with one SQLite database per device and removes it on normal exit. The driver reopens the databases at scripted recovery checkpoints. OpenMLS handles cryptographic randomness.
+The [scenario driver](../server/src/scenario.rs) controls submission and delivery order. Each [actor](../server/src/actor.rs) has its own OpenMLS provider and a fixture credential bound to its signing key. Each run creates a private temporary directory with one SQLite database per device and a separate relay database. It removes the directory on normal exit. The driver reopens the databases at scripted recovery checkpoints. OpenMLS handles cryptographic randomness.
 
-Alice creates the group and adds Bob through his KeyPackage and Welcome. At epoch 1, Alice prepares an Add for Charlie while Bob prepares a self-update. The [in-memory relay](../server/src/relay.rs) checks sender membership and base epoch, accepts Bob's Commit first, and rejects Alice's stale Add without releasing its Welcome. Bob merges his pending Commit. Alice discards hers, applies Bob's Commit, and retries with a fresh KeyPackage. Charlie joins at epoch 3. Alice then removes him at epoch 4.
+Alice creates the group and adds Bob through his KeyPackage and Welcome. At epoch 1, Alice prepares an Add for Charlie while Bob prepares a self-update. The [SQLite relay](../server/src/relay.rs) checks sender membership and base epoch, accepts Bob's Commit first, and rejects Alice's stale Add without releasing its Welcome. Bob merges his pending Commit. Alice discards hers, applies Bob's Commit, and retries with a fresh KeyPackage. Charlie joins at epoch 3. Alice then removes him at epoch 4.
 
-The driver delivers Commits and Welcomes synchronously and assigns recipient-local inbox positions to Commits, Welcomes, and application ciphertext. Actors apply each delivery and advance their cursor in one SQLite transaction. After each Commit, it checks that active actors agree on the epoch and epoch authenticator and that recipients can decrypt current messages. Charlie cannot decrypt an epoch 1 message after joining. The driver delays his removal Commit so it can also verify that his epoch 3 state cannot decrypt fresh epoch 4 data.
+The [relay schema](../server/src/relay/schema.sql) stores the full request with its terminal receipt. Accepted rows have a group sequence and serve as immutable envelopes. Stale rows have no sequence. The admission transaction records the event and assigns each delivery a contiguous recipient-local position. The driver reads the committed rows synchronously in scripted order. After the winning Add for Charlie, it discards the response, reopens the relay, and retries Alice’s saved request to recover the sequence before delivery.
+
+Actors apply each delivery and advance their cursor in one SQLite transaction. After each Commit, the driver checks that active actors agree on the epoch and epoch authenticator and that recipients can decrypt current messages. Charlie cannot decrypt an epoch 1 message after joining. The driver delays his removal Commit so it can also verify that his epoch 3 state cannot decrypt fresh epoch 4 data.
 
 ## Target architecture
 
