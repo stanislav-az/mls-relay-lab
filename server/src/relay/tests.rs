@@ -317,3 +317,82 @@ fn rejections_leave_the_epoch_available_and_stale_ids_stay_bound() -> Result<()>
     assert_counts(&other, 1, 1, 2)?;
     assert_projection(&relay, 2, &[Alice])
 }
+
+#[test]
+fn acknowledgment_is_monotonic_and_scoped_to_the_recipient_and_group() -> Result<()> {
+    let directory = RunDirectory::new()?;
+    let path = directory.0.join("relay.sqlite");
+    let mut relay = Relay::create(&path, GROUP, Alice)?;
+    relay.submit(1, &Submission::commit("join", &add(Bob, 0)))?;
+    relay.submit(2, &Submission::application("hello", Alice, 1, &[4]))?;
+    let mut other = Relay::create(&path, b"other", Alice)?;
+    other.submit(1, &Submission::commit("join", &add(Bob, 0)))?;
+    assert!(other.acknowledge(3, Bob, 2).is_err());
+    assert!(relay.acknowledge(3, Alice, 2).is_err());
+    assert!(relay.acknowledge(3, Charlie, 1).is_err());
+    assert!(relay.acknowledge(3, Bob, 0).is_err());
+    assert!(relay.acknowledge(3, Bob, 2)?);
+    assert!(!relay.acknowledge(4, Bob, 2)?);
+    assert!(!relay.acknowledge(4, Bob, 1)?);
+    assert!(relay.acknowledge(4, Bob, 3).is_err());
+    assert_eq!(other.pending(Bob, 0)?.unwrap().position, 1);
+    assert_eq!(relay.pending(Alice, 0)?.unwrap().position, 1);
+    assert!(relay.pending(Bob, 0)?.is_none());
+    let count: u64 = relay.connection.query_row(
+        "SELECT count(*) FROM events WHERE kind = 'acknowledged'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(count, 1);
+    Ok(())
+}
+
+#[test]
+fn failed_ack_event_leaves_the_delivery_eligible_after_restart() -> Result<()> {
+    let directory = RunDirectory::new()?;
+    let path = directory.0.join("relay.sqlite");
+    let mut relay = Relay::create(&path, GROUP, Alice)?;
+    relay.submit(1, &Submission::commit("join", &add(Bob, 0)))?;
+    relay.connection.execute_batch(
+        "CREATE TEMP TRIGGER fail_event BEFORE INSERT ON events
+         WHEN NEW.kind = 'acknowledged' BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+    )?;
+    assert!(relay.acknowledge(2, Bob, 1).is_err());
+    drop(relay);
+    let mut relay = Relay::open(&path, GROUP)?;
+    assert_eq!(relay.pending(Bob, 0)?.unwrap().position, 1);
+    assert!(relay.acknowledge(3, Bob, 1)?);
+    assert!(relay.pending(Bob, 0)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn reopening_an_admission_only_store_preserves_history_and_pending_work() -> Result<()> {
+    let directory = RunDirectory::new()?;
+    let path = directory.0.join("relay.sqlite");
+    let mut relay = Relay::create(&path, GROUP, Alice)?;
+    relay.submit(1, &Submission::commit("join", &add(Bob, 0)))?;
+    // Reproduce the event columns from before delivery tracing.
+    relay.connection.execute_batch(
+        "ALTER TABLE events RENAME TO original_events;
+         CREATE TABLE events (
+            event_id INTEGER PRIMARY KEY, tick INTEGER NOT NULL, kind TEXT NOT NULL,
+            group_id BLOB NOT NULL, sender TEXT NOT NULL, submission_id TEXT NOT NULL,
+            FOREIGN KEY (group_id, sender, submission_id) REFERENCES submissions
+         );
+         INSERT INTO events SELECT event_id, tick, kind, group_id, sender, submission_id
+         FROM original_events;",
+    )?;
+    drop(relay);
+    let mut relay = Relay::open(&path, GROUP)?;
+    let delivery = relay.pending(Bob, 0)?.unwrap();
+    relay.record_delivery(2, &delivery, DeliveryEvent::Attempted)?;
+    assert!(relay.acknowledge(2, Bob, delivery.position)?);
+    let count: u64 = relay.connection.query_row(
+        "SELECT count(*) FROM events WHERE submission_id = 'join'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(count, 3);
+    Ok(())
+}

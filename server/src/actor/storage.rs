@@ -352,6 +352,23 @@ pub(crate) enum DeliveryOutcome<T> {
     Blocked { expected: u64, received: u64 },
 }
 
+impl<T> DeliveryOutcome<T> {
+    /// Only a newly applied position can produce an application result.
+    pub(crate) fn map<U>(self, convert: impl FnOnce(T) -> U) -> DeliveryOutcome<U> {
+        match self {
+            Self::Applied {
+                applied_through,
+                value,
+            } => DeliveryOutcome::Applied {
+                applied_through,
+                value: convert(value),
+            },
+            Self::Duplicate { applied_through } => DeliveryOutcome::Duplicate { applied_through },
+            Self::Blocked { expected, received } => DeliveryOutcome::Blocked { expected, received },
+        }
+    }
+}
+
 pub(crate) enum Winner<'a> {
     Own(&'a [u8]),
     Peer(&'a [u8]),

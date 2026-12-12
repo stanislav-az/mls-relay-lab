@@ -53,5 +53,8 @@ CREATE TABLE IF NOT EXISTS events (
     group_id BLOB NOT NULL,
     sender TEXT NOT NULL,
     submission_id TEXT NOT NULL,
+    recipient TEXT,
+    position INTEGER,
+    FOREIGN KEY (group_id, recipient, position) REFERENCES inbox,
     FOREIGN KEY (group_id, sender, submission_id) REFERENCES submissions
 );

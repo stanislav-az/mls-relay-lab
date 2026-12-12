@@ -1,14 +1,17 @@
 //! Scripted delivery for one group. Submission order is deterministic,
 //! while keys and ciphertexts still use the provider's randomness.
 
+mod dispatch;
+
 use crate::actor::ActorError;
-use crate::actor::storage::{ActorStore, DeliveryOutcome, Winner};
-use crate::relay::{Delivery, Outcome, Payload, Relay, Submission};
+use crate::actor::storage::{ActorStore, DeliveryOutcome};
+use crate::relay::{Outcome, Relay, Submission};
 use crate::run_directory::RunDirectory;
 use crate::submission::{
     Change,
     Device::{self, *},
 };
+use dispatch::{Actors, Attempts, Fault::*};
 use openmls::prelude::{CredentialWithKey, GroupId};
 use std::path::Path;
 
@@ -47,88 +50,47 @@ fn submit_pending(
     relay.submit(tick, &Submission::commit(&id, &candidate))
 }
 
-fn accepted(outcome: Outcome) -> ScenarioResult<u64> {
+fn accepted(outcome: Outcome) -> ScenarioResult {
     match outcome {
-        Outcome::Accepted { sequence } => Ok(sequence),
+        Outcome::Accepted { .. } => Ok(()),
         other => Err(format!("unexpected submission outcome {other:?}").into()),
     }
 }
 
-fn send(
-    relay: &mut Relay,
-    tick: u64,
-    id: &str,
-    group: &GroupId,
-    sender: Device,
-    store: &mut ActorStore,
-    plaintext: &[u8],
-) -> ScenarioResult<u64> {
-    let (epoch, ciphertext) = store.local(group, |actor| {
-        Ok((actor.group()?.epoch().as_u64(), actor.encrypt(plaintext)?))
-    })?;
-    accepted(relay.submit(
-        tick,
-        &Submission::application(id, sender, epoch, &ciphertext),
-    )?)
-}
-
-/// The script schedules each committed inbox row once.
-fn applied<T>(outcome: DeliveryOutcome<T>) -> ScenarioResult<T> {
-    match outcome {
-        DeliveryOutcome::Applied { value, .. } => Ok(value),
-        DeliveryOutcome::Duplicate { .. } => Err("unexpected duplicate in script".into()),
-        DeliveryOutcome::Blocked { .. } => Err("unexpected inbox gap in script".into()),
+impl Actors {
+    fn send(
+        &mut self,
+        relay: &mut Relay,
+        tick: u64,
+        id: &str,
+        sender: Device,
+        plaintext: &[u8],
+    ) -> ScenarioResult<Vec<u8>> {
+        let group = GroupId::from_slice(relay.group_id());
+        let store = match sender {
+            Alice => &mut self.alice,
+            Bob => &mut self.bob,
+            Charlie => &mut self.charlie,
+        };
+        let (epoch, ciphertext) = store.local(&group, |actor| {
+            Ok((actor.group()?.epoch().as_u64(), actor.encrypt(plaintext)?))
+        })?;
+        accepted(relay.submit(
+            tick,
+            &Submission::application(id, sender, epoch, &ciphertext),
+        )?)?;
+        Ok(ciphertext)
     }
 }
 
-fn commit(store: &mut ActorStore, group: &GroupId, delivery: Delivery) -> ScenarioResult {
-    let Payload::Commit(commit) = delivery.payload else {
-        return Err("expected a Commit".into());
-    };
-    let winner = if delivery.sender == delivery.recipient {
-        Winner::Own(&commit)
-    } else {
-        Winner::Peer(&commit)
-    };
-    applied(store.apply_winner(group, delivery.position, winner, |_| Ok(()))?)
-}
-
-fn join(
-    store: &mut ActorStore,
-    group: &GroupId,
-    delivery: Delivery,
-    inviter: &CredentialWithKey,
-) -> ScenarioResult {
-    let Payload::Welcome(welcome) = delivery.payload else {
-        return Err("expected a Welcome".into());
-    };
-    applied(store.apply(
-        group,
-        delivery.position,
-        |actor| Ok(actor.join(&welcome, group, inviter)?),
-        |_| Ok(()),
-    )?)
-}
-
-fn read_message(
-    store: &mut ActorStore,
-    group: &GroupId,
-    delivery: Delivery,
-    expected: &[u8],
-) -> ScenarioResult<Vec<u8>> {
-    let Payload::Application(ciphertext) = delivery.payload else {
-        return Err("expected application data".into());
-    };
-    let plaintext = applied(store.apply(
-        group,
-        delivery.position,
-        |actor| Ok(actor.decrypt(&ciphertext)?),
-        |_| Ok(()),
-    )?)?;
-    if plaintext != expected {
-        return Err("decrypted message differs from original".into());
+fn check_message(attempts: &Attempts, recipient: Device, expected: &[u8]) -> ScenarioResult {
+    match attempts.get(&recipient) {
+        Some(DeliveryOutcome::Applied {
+            value: Some(plaintext),
+            ..
+        }) if plaintext == expected => Ok(()),
+        _ => Err("expected one successful application decryption".into()),
     }
-    Ok(ciphertext)
 }
 
 /// These probes deliver ciphertext outside the inbox to check MLS rejection.
@@ -176,127 +138,143 @@ pub(crate) fn run() -> ScenarioResult {
     run_in(&directory.0).map(|_| ())
 }
 
-/// The script chooses the tick of each submission and when to read its inbox rows.
-fn run_in(directory: &Path) -> ScenarioResult<GroupId> {
+fn setup(directory: &Path) -> ScenarioResult<(GroupId, Actors, Relay)> {
     let mut alice = create_actor(directory, Alice)?;
-    let mut bob = create_actor(directory, Bob)?;
-    let mut charlie = create_actor(directory, Charlie)?;
+    let bob = create_actor(directory, Bob)?;
+    let charlie = create_actor(directory, Charlie)?;
     let group = alice.create_group()?;
     alice = alice.reopen()?;
     check_epoch(&group, 0, &mut [&mut alice])?;
-    let alice_id = alice.local(&group, |a| Ok(a.credential().clone()))?;
-    let bob_id = bob.local(&group, |a| Ok(a.credential().clone()))?;
-    let charlie_id = charlie.local(&group, |a| Ok(a.credential().clone()))?;
-    println!("Alice created a group at epoch 0 with one member.");
+    let actors = Actors::new(&group, alice, bob, charlie)?;
+    let relay = Relay::create(&directory.join("relay.sqlite"), group.as_slice(), Alice)?;
+    Ok((group, actors, relay))
+}
 
-    let relay_path = directory.join("relay.sqlite");
-    let mut relay = Relay::create(&relay_path, group.as_slice(), Alice)?;
-    invite(&mut alice, &group, "add-bob", Bob, &mut bob, &bob_id)?;
-    let add = accepted(submit_pending(&mut relay, 1, &alice, &group)?)?;
-    commit(&mut alice, &group, relay.delivery(add, Alice)?)?;
-    join(&mut bob, &group, relay.delivery(add, Bob)?, &alice_id)?;
-    check_epoch(&group, 1, &mut [&mut alice, &mut bob])?;
+fn add_bob(group: &GroupId, actors: &mut Actors, relay: &mut Relay) -> ScenarioResult {
+    invite(
+        &mut actors.alice,
+        group,
+        "add-bob",
+        Bob,
+        &mut actors.bob,
+        &actors.identities[&Bob],
+    )?;
+    accepted(submit_pending(relay, 1, &actors.alice, group)?)?;
+    actors.dispatch(relay, 1, &[])?;
+    check_epoch(group, 1, &mut [&mut actors.alice, &mut actors.bob])
+}
+
+fn run_in(directory: &Path) -> ScenarioResult<GroupId> {
+    let (group, mut actors, mut relay) = setup(directory)?;
+    println!("Alice created a group at epoch 0 with one member.");
+    add_bob(&group, &mut actors, &mut relay)?;
     let hello = b"Hello, Bob!";
-    let message = send(&mut relay, 2, "hello", &group, Alice, &mut alice, hello)?;
-    let first = read_message(&mut bob, &group, relay.delivery(message, Bob)?, hello)?;
+    let first = actors.send(&mut relay, 2, "hello", Alice, hello)?;
+    check_message(&actors.dispatch(&mut relay, 2, &[])?, Bob, hello)?;
     println!("Bob joined at epoch 1 and decrypted Alice's message.");
 
+    let charlie_id = actors.identities[&Charlie].clone();
     invite(
-        &mut alice,
+        &mut actors.alice,
         &group,
         "first-add-charlie",
         Charlie,
-        &mut charlie,
+        &mut actors.charlie,
         &charlie_id,
     )?;
-    bob.prepare(&group, "bob-update", |b| {
+    actors.bob.prepare(&group, "bob-update", |b| {
         Ok((b.prepare_self_update()?, Change::SelfUpdate))
     })?;
-    let winner = accepted(submit_pending(&mut relay, 3, &bob, &group)?)?;
-    if submit_pending(&mut relay, 4, &alice, &group)? != Outcome::Stale {
+    accepted(submit_pending(&mut relay, 3, &actors.bob, &group)?)?;
+    if submit_pending(&mut relay, 4, &actors.alice, &group)? != Outcome::Stale {
         return Err("expected Bob's self-update to win".into());
     }
-    alice = alice.reopen()?;
-    bob = bob.reopen()?;
-    check_epoch(&group, 1, &mut [&mut alice, &mut bob])?;
-    commit(&mut bob, &group, relay.delivery(winner, Bob)?)?;
-    commit(&mut alice, &group, relay.delivery(winner, Alice)?)?;
-    bob = bob.reopen()?;
-    check_epoch(&group, 2, &mut [&mut alice, &mut bob])?;
-    if !charlie.local(&group, |c| {
+    actors.alice = actors.alice.reopen()?;
+    actors.bob = actors.bob.reopen()?;
+    check_epoch(&group, 1, &mut [&mut actors.alice, &mut actors.bob])?;
+    actors.dispatch(&mut relay, 4, &[(Bob, DropAck)])?;
+    actors.bob = actors.bob.reopen()?;
+    let retry = actors.dispatch(&mut relay, 5, &[])?;
+    if !matches!(retry.get(&Bob), Some(DeliveryOutcome::Duplicate { .. })) {
+        return Err("expected a duplicate after Bob's lost acknowledgment".into());
+    }
+    check_epoch(&group, 2, &mut [&mut actors.alice, &mut actors.bob])?;
+    if !actors.charlie.local(&group, |c| {
         Ok(matches!(c.group(), Err(ActorError::NotJoined)))
     })? {
         return Err("Charlie joined from a losing Add".into());
     }
     let text = b"After the update";
-    let message = send(&mut relay, 5, "after-update", &group, Bob, &mut bob, text)?;
-    read_message(&mut alice, &group, relay.delivery(message, Alice)?, text)?;
+    actors.send(&mut relay, 6, "after-update", Bob, text)?;
+    actors.dispatch(&mut relay, 6, &[(Alice, DropDelivery)])?;
+    check_message(&actors.dispatch(&mut relay, 7, &[])?, Alice, text)?;
     println!(
-        "Bob recovered his winning self-update. Alice discarded her stale Add and reached epoch 2."
+        "Bob acknowledged his duplicate Commit. Alice discarded her stale Add and reached epoch 2."
     );
 
     invite(
-        &mut alice,
+        &mut actors.alice,
         &group,
         "retry-add-charlie",
         Charlie,
-        &mut charlie,
+        &mut actors.charlie,
         &charlie_id,
     )?;
-    // Discard the response and recover the sequence from Alice's saved request.
-    submit_pending(&mut relay, 6, &alice, &group)?;
+    // Lose the response, recover Alice's receipt, and rediscover the queued rows.
+    submit_pending(&mut relay, 8, &actors.alice, &group)?;
     drop(relay);
-    let mut relay = Relay::open(&relay_path, group.as_slice())?;
-    let add = accepted(submit_pending(&mut relay, 6, &alice, &group)?)?;
-    commit(&mut alice, &group, relay.delivery(add, Alice)?)?;
-    commit(&mut bob, &group, relay.delivery(add, Bob)?)?;
-    charlie = charlie.reopen()?;
-    join(
-        &mut charlie,
-        &group,
-        relay.delivery(add, Charlie)?,
-        &alice_id,
-    )?;
-    check_epoch(&group, 3, &mut [&mut alice, &mut bob, &mut charlie])?;
-    expect_rejection(&mut charlie, &group, &first)?;
+    let mut relay = Relay::open(&directory.join("relay.sqlite"), group.as_slice())?;
+    accepted(submit_pending(&mut relay, 8, &actors.alice, &group)?)?;
+    actors.dispatch(&mut relay, 8, &[(Charlie, DelayHead)])?;
     let greeting = b"Hello, Bob and Charlie!";
-    let current = send(
-        &mut relay, 7, "greeting", &group, Alice, &mut alice, greeting,
-    )?;
-    read_message(&mut bob, &group, relay.delivery(current, Bob)?, greeting)?;
-    read_message(
-        &mut charlie,
+    actors.send(&mut relay, 9, "greeting", Alice, greeting)?;
+    let attempts = actors.dispatch(&mut relay, 9, &[(Charlie, DelayHead)])?;
+    check_message(&attempts, Bob, greeting)?;
+    if !matches!(
+        attempts.get(&Charlie),
+        Some(DeliveryOutcome::Blocked { .. })
+    ) {
+        return Err("expected Charlie to wait for his Welcome".into());
+    }
+    actors.charlie = actors.charlie.reopen()?;
+    actors.dispatch(&mut relay, 10, &[])?;
+    check_epoch(
         &group,
-        relay.delivery(current, Charlie)?,
-        greeting,
+        3,
+        &mut [&mut actors.alice, &mut actors.bob, &mut actors.charlie],
     )?;
-    println!(
-        "Charlie joined at epoch 3 using his persisted KeyPackage and decrypted current data."
-    );
+    expect_rejection(&mut actors.charlie, &group, &first)?;
+    check_message(&actors.dispatch(&mut relay, 11, &[])?, Charlie, greeting)?;
+    println!("Charlie's message waited for his Welcome. He joined and decrypted it at epoch 3.");
 
-    alice.prepare(&group, "remove-charlie", |a| {
+    actors.alice.prepare(&group, "remove-charlie", |a| {
         Ok((
             a.prepare_remove(&charlie_id)?.as_commit().to_vec(),
             Change::Remove(Charlie),
         ))
     })?;
-    let remove = accepted(submit_pending(&mut relay, 8, &alice, &group)?)?;
-    commit(&mut alice, &group, relay.delivery(remove, Alice)?)?;
-    commit(&mut bob, &group, relay.delivery(remove, Bob)?)?;
-    check_epoch(&group, 4, &mut [&mut alice, &mut bob])?;
+    accepted(submit_pending(&mut relay, 12, &actors.alice, &group)?)?;
+    actors.dispatch(&mut relay, 12, &[(Charlie, Offline)])?;
+    check_epoch(&group, 4, &mut [&mut actors.alice, &mut actors.bob])?;
     let farewell = b"Just us again, Bob.";
-    let message = send(
-        &mut relay, 9, "farewell", &group, Alice, &mut alice, farewell,
+    let fresh = actors.send(&mut relay, 13, "farewell", Alice, farewell)?;
+    check_message(
+        &actors.dispatch(&mut relay, 13, &[(Charlie, Offline)])?,
+        Bob,
+        farewell,
     )?;
-    let fresh = read_message(&mut bob, &group, relay.delivery(message, Bob)?, farewell)?;
-    if charlie.local(&group, |c| Ok(c.group()?.epoch().as_u64()))? != 3 {
+    if actors
+        .charlie
+        .local(&group, |c| Ok(c.group()?.epoch().as_u64()))?
+        != 3
+    {
         return Err("expected Charlie to lag at epoch 3".into());
     }
-    expect_rejection(&mut charlie, &group, &fresh)?;
-    commit(&mut charlie, &group, relay.delivery(remove, Charlie)?)?;
-    charlie = charlie.reopen()?;
-    if charlie.applied_through(&group)? != 3
-        || !charlie.local(&group, |c| {
+    expect_rejection(&mut actors.charlie, &group, &fresh)?;
+    actors.dispatch(&mut relay, 14, &[])?;
+    actors.charlie = actors.charlie.reopen()?;
+    if actors.charlie.applied_through(&group)? != 3
+        || !actors.charlie.local(&group, |c| {
             Ok(matches!(c.group(), Err(ActorError::NotJoined)))
         })?
     {
@@ -307,29 +285,4 @@ fn run_in(directory: &Path) -> ScenarioResult<GroupId> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scenario_recovers_all_three_devices_from_sqlite() -> ScenarioResult {
-        let directory = RunDirectory::new()?;
-        let group = run_in(&directory.0)?;
-        let mut alice = ActorStore::open(&directory.0.join("alice.sqlite"))?;
-        let mut bob = ActorStore::open(&directory.0.join("bob.sqlite"))?;
-        let mut charlie = ActorStore::open(&directory.0.join("charlie.sqlite"))?;
-        check_epoch(&group, 4, &mut [&mut alice, &mut bob])?;
-        assert_eq!(alice.applied_through(&group)?, 5);
-        assert_eq!(bob.applied_through(&group)?, 7);
-        assert_eq!(charlie.applied_through(&group)?, 3);
-        assert!(charlie.local(&group, |c| Ok(matches!(
-            c.group(),
-            Err(ActorError::NotJoined)
-        )))?);
-        let mut relay = Relay::open(&directory.0.join("relay.sqlite"), group.as_slice())?;
-        let text = b"after recovery";
-        let message = send(&mut relay, 10, "recovery", &group, Bob, &mut bob, text)?;
-        read_message(&mut alice, &group, relay.delivery(message, Alice)?, text)?;
-        assert_eq!(alice.applied_through(&group)?, 6);
-        Ok(())
-    }
-}
+mod tests;

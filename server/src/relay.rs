@@ -5,6 +5,9 @@ use crate::submission::{Candidate, Change, Device};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::{collections::BTreeSet, error::Error, path::Path, time::Duration};
 
+mod inbox;
+pub(crate) use inbox::DeliveryEvent;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -77,12 +80,17 @@ pub(crate) struct Relay {
 }
 
 impl Relay {
+    pub(crate) fn group_id(&self) -> &[u8] {
+        &self.group_id
+    }
+
     pub(crate) fn create(path: &Path, group_id: &[u8], creator: Device) -> Result<Self> {
         let mut relay = Self::connect(Connection::open(path)?, group_id)?;
         let tx = relay
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("relay/schema.sql"))?;
+        inbox::upgrade_events(&tx)?;
         tx.execute(
             "INSERT INTO groups (group_id, epoch, members) VALUES (?1, 0, ?2)",
             params![group_id, serde_json::to_vec(&[creator])?],
@@ -99,7 +107,11 @@ impl Relay {
             [group_id],
             |_| Ok(()),
         )?;
-        Self::connect(connection, group_id)
+        let mut relay = Self::connect(connection, group_id)?;
+        let tx = relay.connection.transaction()?;
+        inbox::upgrade_events(&tx)?;
+        tx.commit()?;
+        Ok(relay)
     }
 
     fn connect(connection: Connection, group_id: &[u8]) -> Result<Self> {
@@ -223,7 +235,7 @@ impl Relay {
         Ok(outcome)
     }
 
-    /// The script selects a committed delivery by sequence. Its position and
+    /// Resolve a committed delivery by sequence. Its position and
     /// payload come from the original routing decision, even after removal.
     pub(crate) fn delivery(&self, sequence: u64, recipient: Device) -> Result<Delivery> {
         let (position, sender, kind, payload): (u64, String, String, Vec<u8>) =

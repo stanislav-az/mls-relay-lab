@@ -1,6 +1,6 @@
 # MLS Relay Lab architecture
 
-**Status** · The Rust demo runs a scripted three-actor MLS scenario with SQLite-backed actors, atomic relay admission, and durable recipient inboxes. Delivery retries, relay acknowledgments, fault scheduling, the control API, and the browser debugger are planned.
+**Status** · The Rust demo runs a scripted three-actor MLS scenario with SQLite-backed actors, atomic relay admission, durable recipient inboxes, and cumulative acknowledgments. A logical clock drives delivery retries and scripted link faults. The control API and browser debugger are planned.
 
 ## Current implementation
 
@@ -8,13 +8,17 @@ The [scenario driver](../server/src/scenario.rs) controls submission and deliver
 
 Alice creates the group and adds Bob through his KeyPackage and Welcome. At epoch 1, Alice prepares an Add for Charlie while Bob prepares a self-update. The [SQLite relay](../server/src/relay.rs) checks sender membership and base epoch, accepts Bob's Commit first, and rejects Alice's stale Add without releasing its Welcome. Bob merges his pending Commit. Alice discards hers, applies Bob's Commit, and retries with a fresh KeyPackage. Charlie joins at epoch 3. Alice then removes him at epoch 4.
 
-The [relay schema](../server/src/relay/schema.sql) stores the full request with its terminal receipt. Accepted rows have a group sequence and serve as immutable envelopes. Stale rows have no sequence. The admission transaction records the event and assigns each delivery a contiguous recipient-local position. The driver reads the committed rows synchronously in scripted order. After the winning Add for Charlie, it discards the response, reopens the relay, and retries Alice’s saved request to recover the sequence before delivery.
+The [relay schema](../server/src/relay/schema.sql) stores the full request with its terminal receipt. Accepted rows have a group sequence and serve as immutable envelopes. Stale rows have no sequence. The admission transaction records the event and assigns each delivery a contiguous recipient-local position. After the winning Add for Charlie, the driver discards the response, reopens the relay, and retries Alice’s saved request to recover the receipt.
+
+On each dispatch tick the [dispatcher](../server/src/scenario/dispatch.rs) gives Alice, Bob, and Charlie one turn each in that order. It reads the earliest [unacknowledged inbox row](../server/src/relay/inbox.rs) for each online device, including devices removed from the current roster. A scripted delay can let the second row arrive first. A blocked or dropped delivery stays eligible for the next tick. The relay holds no transaction while an actor processes a message.
+
+The demo drops Bob's acknowledgment after his self-update. His duplicate response reports his durable cursor, and the relay records the prefix advance and its trace event in one transaction. Later, Charlie's application attempt arrives before his Welcome and blocks while Bob decrypts his copy. Charlie joins on the next tick and decrypts on the following tick.
 
 Actors apply each delivery and advance their cursor in one SQLite transaction. After each Commit, the driver checks that active actors agree on the epoch and epoch authenticator and that recipients can decrypt current messages. Charlie cannot decrypt an epoch 1 message after joining. The driver delays his removal Commit so it can also verify that his epoch 3 state cannot decrypt fresh epoch 4 data.
 
 ## Target architecture
 
-The following sections describe the intended first release. The durable relay will let actors catch up independently after delays or a relay restart. The browser debugger will show a protocol timeline, each actor's local epoch, and delivery attempts.
+The following sections describe the intended first release. The durable relay lets actors catch up independently after delays or a relay restart. The browser debugger will show a protocol timeline, each actor's local epoch, and delivery attempts.
 
 The first release runs one group per scenario with one device per actor. It covers group creation, Add, Remove, self-update, and encrypted application messages. Membership proposals are included inline in their Commits. The topology labels Relay A, B, and C represent logical actor links to one ordering service. Matrix homeservers, Matrix room state resolution, MIMI interoperability, and coordination across relay replicas are outside this release.
 
