@@ -23,18 +23,18 @@ pub(crate) enum DeliveryEvent {
     Attempted,
     Dropped,
     Applied,
-    Blocked,
+    Blocked { expected: u64 },
     Duplicate,
     AckLost,
 }
 
 impl DeliveryEvent {
-    fn name(self) -> &'static str {
+    fn name(&self) -> &'static str {
         match self {
             Self::Attempted => "attempted",
             Self::Dropped => "dropped",
             Self::Applied => "applied",
-            Self::Blocked => "blocked",
+            Self::Blocked { .. } => "blocked",
             Self::Duplicate => "duplicate",
             Self::AckLost => "ack_lost",
         }
@@ -98,7 +98,18 @@ impl Relay {
     /// Offset zero selects the earliest unacknowledged row. A link can delay
     /// that row and attempt a later one without consuming either position.
     pub(crate) fn pending(&self, recipient: Device, offset: u64) -> Result<Option<Delivery>> {
-        let sequence = self
+        self.pending_sequence(recipient, offset)?
+            .map(|seq| self.delivery(seq, recipient))
+            .transpose()
+    }
+
+    /// Check scheduling prerequisites without reading the MLS message.
+    pub(crate) fn has_pending(&self, recipient: Device) -> Result<bool> {
+        Ok(self.pending_sequence(recipient, 0)?.is_some())
+    }
+
+    fn pending_sequence(&self, recipient: Device, offset: u64) -> Result<Option<u64>> {
+        Ok(self
             .connection
             .query_row(
                 "SELECT sequence FROM recipient_inbox
@@ -109,10 +120,7 @@ impl Relay {
                 params![self.group_id, recipient.identity_name(), offset],
                 |row| row.get(0),
             )
-            .optional()?;
-        sequence
-            .map(|seq| self.delivery(seq, recipient))
-            .transpose()
+            .optional()?)
     }
 
     pub(crate) fn record_delivery(
@@ -128,6 +136,10 @@ impl Relay {
             delivery.recipient,
             delivery.position,
             event.name(),
+            match event {
+                DeliveryEvent::Blocked { expected } => Some(expected),
+                _ => None,
+            },
         )
     }
 
@@ -160,6 +172,7 @@ impl Relay {
                 recipient,
                 applied_through,
                 "acknowledged",
+                None,
             )?;
         }
         tx.commit()?;
@@ -174,13 +187,15 @@ fn record(
     recipient: Device,
     position: u64,
     kind: &str,
+    expected: Option<u64>,
 ) -> Result<()> {
     let inserted = connection.execute(
-        "INSERT INTO events (tick, kind, group_id, sender, submission_id, recipient, position)
-         SELECT ?1, ?2, group_id, sender, submission_id, recipient, position
-         FROM recipient_inbox JOIN submissions USING (group_id, sequence)
+        "INSERT INTO events (tick, kind, group_id, sender, submission_id, recipient, position,
+                             relay_epoch, expected_position)
+         SELECT ?1, ?2, group_id, sender, submission_id, recipient, position, epoch, ?6
+         FROM recipient_inbox JOIN submissions USING (group_id, sequence) JOIN groups USING (group_id)
          WHERE group_id = ?3 AND recipient = ?4 AND position = ?5",
-        params![tick, kind, group, recipient.identity_name(), position],
+        params![tick, kind, group, recipient.identity_name(), position, expected],
     )?;
     if inserted != 1 {
         return Err("unknown inbox position".into());

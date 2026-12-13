@@ -92,7 +92,12 @@ impl Actors {
                 DeliveryOutcome::Duplicate { applied_through } => {
                     (DeliveryEvent::Duplicate, Some(*applied_through))
                 }
-                DeliveryOutcome::Blocked { .. } => (DeliveryEvent::Blocked, None),
+                DeliveryOutcome::Blocked { expected, .. } => (
+                    DeliveryEvent::Blocked {
+                        expected: *expected,
+                    },
+                    None,
+                ),
             };
             relay.record_delivery(tick, &delivery, event)?;
             if let Some(position) = acknowledgment {

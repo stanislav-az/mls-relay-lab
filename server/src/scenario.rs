@@ -1,21 +1,23 @@
 //! Scripted delivery for one group. Submission order is deterministic,
 //! while keys and ciphertexts still use the provider's randomness.
 
+pub(crate) mod debugger;
 mod dispatch;
 mod scheduler;
 
 use crate::actor::ActorError;
 use crate::actor::storage::{ActorStore, DeliveryOutcome, PendingApplication};
-use crate::relay::{Outcome, Relay, Submission};
+use crate::relay::{Observation, Outcome, Relay, Submission};
 use crate::run_directory::RunDirectory;
 use crate::submission::{
-    Change,
+    Candidate, Change,
     Device::{self, *},
 };
 use dispatch::{Actors, Attempts};
 use openmls::prelude::{CredentialWithKey, GroupId};
 use scheduler::{Fault::*, Scheduler};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 type ScenarioResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -27,7 +29,7 @@ fn invite(
     joiner: Device,
     actor: &mut ActorStore,
     credential: &CredentialWithKey,
-) -> ScenarioResult {
+) -> ScenarioResult<Candidate> {
     let package = actor.local(group, |actor| actor.key_package())?;
     alice.prepare(group, submission_id, |alice| {
         let add = alice.prepare_add(package, credential)?;
@@ -38,8 +40,7 @@ fn invite(
                 welcome: add.welcome,
             },
         ))
-    })?;
-    Ok(())
+    })
 }
 
 fn submit_pending(
@@ -85,6 +86,14 @@ fn submit_application(
 }
 
 impl Actors {
+    fn store_mut(&mut self, device: Device) -> &mut ActorStore {
+        match device {
+            Alice => &mut self.alice,
+            Bob => &mut self.bob,
+            Charlie => &mut self.charlie,
+        }
+    }
+
     fn send(
         &mut self,
         relay: &mut Relay,
@@ -94,12 +103,12 @@ impl Actors {
         plaintext: &[u8],
     ) -> ScenarioResult<Vec<u8>> {
         let group = GroupId::from_slice(relay.group_id());
-        let store = match sender {
-            Alice => &mut self.alice,
-            Bob => &mut self.bob,
-            Charlie => &mut self.charlie,
-        };
+        let store = self.store_mut(sender);
         let application = store.prepare_application(&group, id, plaintext)?;
+        relay.prepared(
+            tick,
+            &Submission::application(id, sender, application.epoch, &application.ciphertext),
+        )?;
         accepted(submit_application(
             relay,
             tick,
@@ -178,7 +187,8 @@ const UPDATE_MESSAGE: &[u8] = b"After the update";
 const GREETING: &[u8] = b"Hello, Bob and Charlie!";
 const FAREWELL: &[u8] = b"Just us again, Bob.";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) enum Phase {
     AddBob,
     SendHello,
@@ -212,7 +222,8 @@ impl Phase {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) enum Status {
     Ready,
     Waiting,
@@ -224,6 +235,7 @@ pub(crate) enum Status {
 /// Only the current phase's input runs once. Further ticks retry pending work
 /// from the stores until the phase's delivery prerequisite is met.
 pub(crate) struct ScenarioRun {
+    run_id: u64,
     tick: u64,
     phase: Phase,
     started: bool,
@@ -239,9 +251,11 @@ pub(crate) struct ScenarioRun {
 
 impl ScenarioRun {
     pub(crate) fn new() -> ScenarioResult<Self> {
+        static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
         let directory = RunDirectory::new()?;
         let (group, actors, relay) = setup(&directory.0)?;
         Ok(Self {
+            run_id: NEXT_RUN.fetch_add(1, Ordering::Relaxed),
             tick: 0,
             phase: Phase::AddBob,
             started: false,
@@ -254,15 +268,35 @@ impl ScenarioRun {
         })
     }
 
-    // The CLI always uses the script. Interactive callers can override links.
+    fn open_relay(&self) -> ScenarioResult<Relay> {
+        Relay::open(
+            &self.directory.0.join("relay.sqlite"),
+            self.group.as_slice(),
+        )
+    }
+
+    // Persist the observation first so a failed insert leaves the link unchanged.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn pause_link(&mut self, device: Device) {
-        self.scheduler.pause(device);
+    pub(crate) fn pause_link(&mut self, device: Device) -> ScenarioResult {
+        if !self.scheduler.paused(device) {
+            self.record_link(Observation::LinkPaused(device))?;
+            self.scheduler.pause(device);
+        }
+        Ok(())
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn resume_link(&mut self, device: Device) {
-        self.scheduler.resume(device);
+    pub(crate) fn resume_link(&mut self, device: Device) -> ScenarioResult {
+        if self.scheduler.paused(device) {
+            self.record_link(Observation::LinkResumed(device))?;
+            self.scheduler.resume(device);
+        }
+        Ok(())
+    }
+
+    fn record_link(&self, observation: Observation<'_>) -> ScenarioResult {
+        let (_, relay) = self.stores.as_ref().ok_or("missing scenario stores")?;
+        relay.observe(self.tick, observation)
     }
 
     pub(crate) fn step(&mut self) -> ScenarioResult<Status> {
@@ -271,10 +305,23 @@ impl ScenarioRun {
         }
         let (actors, relay) = self.stores.take().ok_or("missing scenario stores")?;
         self.tick += 1;
-        match self.advance(actors, relay) {
+        let result = self.advance(actors, relay).and_then(|(actors, relay)| {
+            match self.status {
+                Status::Waiting => relay.observe(self.tick, Observation::Waiting)?,
+                Status::Completed => relay.observe(self.tick, Observation::Completed)?,
+                _ => {}
+            }
+            Ok((actors, relay))
+        });
+        match result {
             Ok(stores) => self.stores = Some(stores),
             Err(error) => {
                 self.status = Status::Failed;
+                // The event store itself may have caused the failure. Preserve
+                // the original error and never put its contents into the log.
+                let _ = self
+                    .open_relay()
+                    .and_then(|relay| relay.observe(self.tick, Observation::Failed));
                 return Err(error);
             }
         }
@@ -300,13 +347,17 @@ impl ScenarioRun {
             return Ok((actors, relay));
         }
 
+        for &(device, fault) in &faults {
+            if !self.scheduler.paused(device) && relay.has_pending(device)? {
+                relay.observe(self.tick, Observation::Fault(device, fault.name()))?;
+            }
+        }
         let attempts = actors.dispatch(&mut relay, self.tick, &faults)?;
         if !self.started {
             return Ok((actors, relay));
         }
         self.check_decryptions(&attempts, &relay)?;
-        let caught_up =
-            |device| -> ScenarioResult<bool> { Ok(relay.pending(device, 0)?.is_none()) };
+        let caught_up = |device| -> ScenarioResult<bool> { Ok(!relay.has_pending(device)?) };
         let group = &self.group;
         match self.phase {
             AddBob if caught_up(Alice)? && caught_up(Bob)? => {
@@ -393,7 +444,7 @@ impl ScenarioRun {
         // Validate each decryption on the tick it actually happens, even if
         // another recipient is still paused.
         let check_last = |recipient, expected: &[u8]| -> ScenarioResult {
-            if attempts.contains_key(&recipient) && relay.pending(recipient, 0)?.is_none() {
+            if attempts.contains_key(&recipient) && !relay.has_pending(recipient)? {
                 check_message(attempts, recipient, expected)?;
             }
             Ok(())
@@ -422,7 +473,7 @@ impl ScenarioRun {
         let tick = self.tick;
         match self.phase {
             AddBob => {
-                invite(
+                let candidate = invite(
                     &mut actors.alice,
                     group,
                     "add-bob",
@@ -430,20 +481,21 @@ impl ScenarioRun {
                     &mut actors.bob,
                     &actors.identities[&Bob],
                 )?;
+                relay.prepared(tick, &Submission::commit("add-bob", &candidate))?;
                 accepted(submit_pending(&mut relay, tick, &actors.alice, group)?)?;
             }
             SendHello => {
                 // Dispatch rediscovers the unsent application after Alice reopens.
-                self.first_ciphertext = Some(
-                    actors
-                        .alice
-                        .prepare_application(group, "hello", HELLO)?
-                        .ciphertext,
-                );
+                let hello = actors.alice.prepare_application(group, "hello", HELLO)?;
+                relay.prepared(
+                    tick,
+                    &Submission::application(&hello.id, Alice, hello.epoch, &hello.ciphertext),
+                )?;
+                self.first_ciphertext = Some(hello.ciphertext);
                 actors.alice = actors.alice.reopen()?;
             }
             PrepareRace => {
-                invite(
+                let candidate = invite(
                     &mut actors.alice,
                     group,
                     "first-add-charlie",
@@ -451,9 +503,11 @@ impl ScenarioRun {
                     &mut actors.charlie,
                     &actors.identities[&Charlie],
                 )?;
-                actors.bob.prepare(group, "bob-update", |b| {
+                relay.prepared(tick, &Submission::commit("first-add-charlie", &candidate))?;
+                let update = actors.bob.prepare(group, "bob-update", |b| {
                     Ok((b.prepare_self_update()?, Change::SelfUpdate))
                 })?;
+                relay.prepared(tick, &Submission::commit("bob-update", &update))?;
                 accepted(submit_pending(&mut relay, tick, &actors.bob, group)?)?;
             }
             ResolveRace => {
@@ -468,7 +522,7 @@ impl ScenarioRun {
                 actors.send(&mut relay, tick, "after-update", Bob, UPDATE_MESSAGE)?;
             }
             AddCharlie => {
-                invite(
+                let candidate = invite(
                     &mut actors.alice,
                     group,
                     "retry-add-charlie",
@@ -476,17 +530,23 @@ impl ScenarioRun {
                     &mut actors.charlie,
                     &actors.identities[&Charlie],
                 )?;
+                relay.prepared(tick, &Submission::commit("retry-add-charlie", &candidate))?;
                 // Lose the response, then recover the receipt with the saved request.
                 submit_pending(&mut relay, tick, &actors.alice, group)?;
                 drop(relay);
-                relay = Relay::open(&self.directory.0.join("relay.sqlite"), group.as_slice())?;
+                relay = self.open_relay()?;
+                relay.observe(tick, Observation::RelayRestarted)?;
                 accepted(submit_pending(&mut relay, tick, &actors.alice, group)?)?;
+                relay.observe(
+                    tick,
+                    Observation::ReceiptRecovered(Alice, "retry-add-charlie"),
+                )?;
             }
             SendGreeting => {
                 actors.send(&mut relay, tick, "greeting", Alice, GREETING)?;
             }
             RemoveCharlie => {
-                actors.alice.prepare(group, "remove-charlie", |a| {
+                let removal = actors.alice.prepare(group, "remove-charlie", |a| {
                     Ok((
                         a.prepare_remove(&actors.identities[&Charlie])?
                             .as_commit()
@@ -494,6 +554,7 @@ impl ScenarioRun {
                         Change::Remove(Charlie),
                     ))
                 })?;
+                relay.prepared(tick, &Submission::commit("remove-charlie", &removal))?;
                 accepted(submit_pending(&mut relay, tick, &actors.alice, group)?)?;
             }
             SendFarewell => {

@@ -20,6 +20,17 @@ The demo drops Bob's acknowledgment after his self-update. His duplicate respons
 
 Actors apply each delivery and advance their cursor in one SQLite transaction. After each Commit, the driver checks that active actors agree on the epoch and epoch authenticator and that recipients can decrypt current messages. Charlie cannot decrypt an epoch 1 message after joining. The driver delays his removal Commit so it can also verify that his epoch 3 state cannot decrypt fresh epoch 4 data.
 
+### Debugger reads
+
+The [in-process debugger](../server/src/scenario/debugger.rs) exposes two serializable views. Each run has a process-local ID and its own temporary databases. HTTP and live notifications are still planned.
+
+- `ScenarioRun::snapshot()` holds exclusive access to the run between commands. A single relay read transaction captures the roster, epoch, latest accepted sequence, inbox and ACK positions, and `traceCursor`. Each actor reads its applied epoch, pending Commit ID and cursor together. The snapshot also reports each link's manual pause and effective fault for the current phase. Outstanding deliveries include applied positions with lost ACKs.
+- `ScenarioRun::events(after, limit)` reads the [durable trace](../server/src/relay/trace.rs) in ascending event-ID order. Start at zero. Pass `nextAfter` as the exclusive cursor for the next page while `hasMore` is true. An empty page preserves the supplied cursor. Zero-sized requests fail and larger requests are capped at 100 events. A snapshot cursor marks the end of the history visible at that boundary. Fetch from zero to display that history on first attachment.
+
+`authenticatorAgreement` is null until local membership and epochs match the relay projection. Once they match, the harness compares authenticators internally and exposes only the boolean result. ACK loss alone does not prevent comparison. Neither view includes plaintext, credentials, MLS bytes, authenticators or error details.
+
+The event log captures relay epochs at write time. Preparation records keep their original metadata and never acquire a sequence from a later receipt. Admission and ACK events share their respective relay transactions. The harness separately records preparation after actor commit, link changes, fault decisions, relay reopen, receipt recovery, waiting, completion and failure. If the event store itself fails, the run still enters the failed state and the failure event is best effort. [Debugger regression tests](../server/src/scenario/tests/read_model.rs)
+
 ## Target architecture
 
 The following sections describe the intended first release. The durable relay lets actors catch up independently after delays or a relay restart. The browser debugger will show a protocol timeline, each actor's local epoch, and delivery attempts.

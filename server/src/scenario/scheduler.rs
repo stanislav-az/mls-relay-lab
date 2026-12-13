@@ -13,12 +13,27 @@ pub(super) enum Fault {
     DropAck,
 }
 
+impl Fault {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::DelayHead => "delay_head",
+            Self::DropDelivery => "drop_delivery",
+            Self::DropAck => "drop_ack",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Scheduler {
     paused: BTreeSet<Device>,
 }
 
 impl Scheduler {
+    pub fn paused(&self, device: Device) -> bool {
+        self.paused.contains(&device)
+    }
+
     pub fn pause(&mut self, device: Device) {
         self.paused.insert(device);
     }

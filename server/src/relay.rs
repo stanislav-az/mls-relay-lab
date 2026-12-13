@@ -5,8 +5,13 @@ use crate::submission::{Candidate, Change, Device};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::{collections::BTreeSet, error::Error, path::Path, time::Duration};
 
+mod projection;
 mod recipient_inbox;
+mod trace;
+
+pub(crate) use projection::Projection;
 pub(crate) use recipient_inbox::{Delivery, DeliveryEvent, Payload};
+pub(crate) use trace::{Observation, TracePage};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -28,6 +33,19 @@ pub(crate) struct Submission<'a> {
 }
 
 impl<'a> Submission<'a> {
+    fn routing(&self) -> (&'static str, Option<&'static str>, Option<&[u8]>) {
+        match self.change {
+            Some(Change::Add { joiner, welcome }) => (
+                "add",
+                Some(joiner.identity_name()),
+                Some(welcome.as_slice()),
+            ),
+            Some(Change::Remove(target)) => ("remove", Some(target.identity_name()), None),
+            Some(Change::SelfUpdate) => ("update", None, None),
+            None => ("application", None, None),
+        }
+    }
+
     pub(crate) fn commit(id: &'a str, candidate: &'a Candidate) -> Self {
         Self {
             id,
@@ -144,16 +162,7 @@ impl Relay {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let sender = request.sender.identity_name();
-        let (operation, target, welcome) = match request.change {
-            Some(Change::Add { joiner, welcome }) => (
-                "add",
-                Some(joiner.identity_name()),
-                Some(welcome.as_slice()),
-            ),
-            Some(Change::Remove(target)) => ("remove", Some(target.identity_name()), None),
-            Some(Change::SelfUpdate) => ("update", None, None),
-            None => ("application", None, None),
-        };
+        let (operation, target, welcome) = request.routing();
 
         // An epoch beyond SQLite's integer range cannot match a saved request.
         // Compare it as NULL so a reused ID still conflicts before the epoch check.
@@ -207,8 +216,8 @@ impl Relay {
             recipient_inbox::enqueue(&tx, group, sequence, request, members)?;
         }
         tx.execute(
-            "INSERT INTO events (tick, kind, group_id, sender, submission_id)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO events (tick, kind, group_id, sender, submission_id, relay_epoch)
+             SELECT ?1, ?2, group_id, ?4, ?5, epoch FROM groups WHERE group_id = ?3",
             params![tick, event, group, sender, request.id],
         )?;
         checkpoint(Checkpoint::BeforeCommit)?;

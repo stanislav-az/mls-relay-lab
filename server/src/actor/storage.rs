@@ -81,6 +81,41 @@ impl ActorStore {
         Ok(Self(connection))
     }
 
+    /// A failed scenario may already have dropped its connections. Inspection
+    /// must never create a replacement database or run migrations.
+    pub(crate) fn open_read_only(path: &Path) -> Result<Self> {
+        Ok(Self(Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?))
+    }
+
+    /// Read the applied group and cursor together without loading the signer
+    /// or deserializing the outgoing Commit and Welcome.
+    pub(crate) fn inspect<T>(
+        &mut self,
+        group_id: &GroupId,
+        inspect: impl FnOnce(Option<&MlsGroup>, u64, Option<String>) -> T,
+    ) -> Result<T> {
+        let tx = self.0.transaction()?;
+        let group = MlsGroup::load(Provider::new(&tx).storage(), group_id)?;
+        let pending = tx
+            .query_row(
+                "SELECT submission_id FROM pending_submission WHERE group_id = ?1",
+                [group_id.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if group.as_ref().is_some_and(|g| g.pending_commit().is_some()) != pending.is_some() {
+            return Err("inconsistent persisted pending submission".into());
+        }
+        Ok(inspect(
+            group.as_ref(),
+            Self::cursor(&tx, group_id)?,
+            pending,
+        ))
+    }
+
     pub(crate) fn create_identity(&mut self, device: Device) -> Result<()> {
         let name = device.identity_name();
         let tx = self.0.transaction()?;

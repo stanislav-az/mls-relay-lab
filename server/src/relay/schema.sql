@@ -50,16 +50,47 @@ CREATE TABLE IF NOT EXISTS acknowledgments (
     FOREIGN KEY (group_id, recipient, position) REFERENCES recipient_inbox
 );
 
--- Durable event log for observability and debugging
+-- One append-only cursor spans both relay transactions and fixture observations.
+-- A preparation precedes its receipt. Keep the actor and original metadata on
+-- that row so later admission cannot retroactively give it a sequence.
 CREATE TABLE IF NOT EXISTS events (
     event_id INTEGER PRIMARY KEY,
     tick INTEGER NOT NULL CHECK (tick >= 0),
     kind TEXT NOT NULL,
-    group_id BLOB NOT NULL,
-    sender TEXT NOT NULL,
-    submission_id TEXT NOT NULL,
+    group_id BLOB NOT NULL REFERENCES groups,
+    relay_epoch INTEGER NOT NULL CHECK (relay_epoch >= 0),
+    sender TEXT,
+    submission_id TEXT,
     recipient TEXT,
     position INTEGER,
+    expected_position INTEGER,
+    actor TEXT,
+    fault TEXT,
+    prepared_epoch INTEGER,
+    prepared_operation TEXT,
+    prepared_target TEXT,
+    CHECK ((recipient IS NULL) = (position IS NULL)),
+    CHECK ((kind = 'blocked') = (expected_position IS NOT NULL)),
+    CHECK ((kind = 'fault') = (fault IS NOT NULL)),
+    CHECK ((kind = 'prepared') = (prepared_epoch IS NOT NULL)),
+    CHECK ((kind = 'prepared') = (prepared_operation IS NOT NULL)),
+    CHECK ((kind IN ('prepared', 'link_paused', 'link_resumed', 'fault')) = (actor IS NOT NULL)),
+    CHECK (
+        (kind = 'prepared' AND sender IS NULL AND submission_id IS NOT NULL AND position IS NULL)
+        OR (kind IN ('link_paused', 'link_resumed', 'fault', 'relay_restarted',
+                     'waiting', 'completed', 'failed')
+            AND sender IS NULL AND submission_id IS NULL AND position IS NULL)
+        OR (kind IN ('admitted', 'stale', 'receipt_recovered')
+            AND sender IS NOT NULL AND submission_id IS NOT NULL AND position IS NULL)
+        OR (kind IN ('attempted', 'applied', 'dropped', 'blocked', 'duplicate', 'ack_lost', 'acknowledged')
+            AND sender IS NOT NULL AND submission_id IS NOT NULL AND position IS NOT NULL)
+    ),
     FOREIGN KEY (group_id, recipient, position) REFERENCES recipient_inbox,
     FOREIGN KEY (group_id, sender, submission_id) REFERENCES submissions
 );
+
+-- A recovered outbox request can be presented for preparation again.
+CREATE UNIQUE INDEX IF NOT EXISTS one_preparation
+    ON events (group_id, actor, submission_id) WHERE kind = 'prepared';
+
+CREATE INDEX IF NOT EXISTS events_by_group ON events (group_id, event_id);
