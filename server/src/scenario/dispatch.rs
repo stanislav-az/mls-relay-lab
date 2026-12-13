@@ -2,20 +2,12 @@
 //! work, including retries, comes from SQLite. The harness supplies only the
 //! faults for this tick and retains the actors across relay restarts.
 
-use super::{ScenarioResult, submit_application};
+use super::{ScenarioResult, scheduler::Fault, submit_application};
 use crate::actor::storage::{ActorStore, DeliveryOutcome, Winner};
 use crate::relay::{Delivery, DeliveryEvent, Payload, Relay};
 use crate::submission::Device::{self, *};
 use openmls::prelude::{CredentialWithKey, GroupId};
 use std::collections::BTreeMap;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Fault {
-    Offline,
-    DelayHead,
-    DropDelivery,
-    DropAck,
-}
 
 pub(super) type Attempts = BTreeMap<Device, DeliveryOutcome<Option<Vec<u8>>>>;
 
