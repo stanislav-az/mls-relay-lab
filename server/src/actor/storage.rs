@@ -60,17 +60,7 @@ impl ActorStore {
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let mut connection = Connection::open(path)?;
         SqliteStorageProvider::<JsonCodec, _>::new(&mut connection).run_migrations()?;
-        connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS actor_identity (
-                id INTEGER PRIMARY KEY CHECK(id = 1), name TEXT NOT NULL, public_key BLOB NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS inbox_progress (
-                group_id BLOB PRIMARY KEY NOT NULL, position INTEGER NOT NULL CHECK(position >= 0)
-             );
-             CREATE TABLE IF NOT EXISTS pending_submission (
-                group_id BLOB PRIMARY KEY NOT NULL, submission_id TEXT NOT NULL, candidate BLOB NOT NULL
-             );",
-        )?;
+        connection.execute_batch(include_str!("storage/schema.sql"))?;
         Ok(Self(connection))
     }
 

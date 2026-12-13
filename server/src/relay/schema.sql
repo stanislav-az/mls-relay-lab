@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS groups (
     members BLOB NOT NULL
 );
 
+-- Relay message store - Store the original request, outcome and accepted envelope.
 -- A terminal receipt retains the entire request for exact retry comparison.
 -- A non-null sequence makes this row an immutable accepted envelope as well.
 CREATE TABLE IF NOT EXISTS submissions (
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS recipient_inbox (
     FOREIGN KEY (group_id, sequence) REFERENCES submissions (group_id, sequence)
 );
 
+-- Relay delivery progress - Track how far each recipient has acknowledged.
 -- An absent prefix means no positions have been acknowledged yet.
 CREATE TABLE IF NOT EXISTS acknowledgments (
     group_id BLOB NOT NULL,
@@ -48,6 +50,7 @@ CREATE TABLE IF NOT EXISTS acknowledgments (
     FOREIGN KEY (group_id, recipient, position) REFERENCES recipient_inbox
 );
 
+-- Durable event log for observability and debugging
 CREATE TABLE IF NOT EXISTS events (
     event_id INTEGER PRIMARY KEY,
     tick INTEGER NOT NULL CHECK (tick >= 0),

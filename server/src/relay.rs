@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use std::{collections::BTreeSet, error::Error, path::Path, time::Duration};
 
 mod recipient_inbox;
-pub(crate) use recipient_inbox::DeliveryEvent;
+pub(crate) use recipient_inbox::{Delivery, DeliveryEvent, Payload};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -52,19 +52,6 @@ impl<'a> Submission<'a> {
             change: None,
         }
     }
-}
-
-pub(crate) struct Delivery {
-    pub position: u64,
-    pub sender: Device,
-    pub recipient: Device,
-    pub payload: Payload,
-}
-
-pub(crate) enum Payload {
-    Commit(Vec<u8>),
-    Welcome(Vec<u8>),
-    Application(Vec<u8>),
 }
 
 #[derive(PartialEq, Eq)]
@@ -217,7 +204,7 @@ impl Relay {
             params![group, sender, request.id, request.base_epoch, operation, target, request.payload, welcome, sequence],
         )?;
         if let Some(sequence) = sequence {
-            enqueue(&tx, group, sequence, request, members)?;
+            recipient_inbox::enqueue(&tx, group, sequence, request, members)?;
         }
         tx.execute(
             "INSERT INTO events (tick, kind, group_id, sender, submission_id)
@@ -228,31 +215,6 @@ impl Relay {
         tx.commit()?;
         checkpoint(Checkpoint::BeforeResponse)?;
         Ok(outcome)
-    }
-
-    /// Resolve a committed delivery by sequence. Its position and
-    /// payload come from the original routing decision, even after removal.
-    pub(crate) fn delivery(&self, sequence: u64, recipient: Device) -> Result<Delivery> {
-        let (position, sender, kind, payload): (u64, String, String, Vec<u8>) =
-            self.connection.query_row(
-                "SELECT position, sender, kind,
-                    CASE kind WHEN 'welcome' THEN welcome ELSE payload END
-             FROM recipient_inbox JOIN submissions USING (group_id, sequence)
-             WHERE group_id = ?1 AND sequence = ?2 AND recipient = ?3",
-                params![self.group_id, sequence, recipient.identity_name()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )?;
-        Ok(Delivery {
-            position,
-            sender: Device::from_identity(sender.as_bytes()).ok_or("unknown sender")?,
-            recipient,
-            payload: match kind.as_str() {
-                "commit" => Payload::Commit(payload),
-                "welcome" => Payload::Welcome(payload),
-                "application" => Payload::Application(payload),
-                _ => return Err("unknown inbox message kind".into()),
-            },
-        })
     }
 }
 
@@ -295,34 +257,6 @@ fn advance_projection(
         |row| row.get(0),
     )?;
     Ok(Outcome::Accepted { sequence })
-}
-
-/// All positions are allocated under the admission write lock. Inbox history
-/// is retained for the run, including rows for devices that leave the group.
-fn enqueue(
-    tx: &Transaction<'_>,
-    group: &[u8],
-    sequence: u64,
-    request: &Submission<'_>,
-    members: BTreeSet<Device>,
-) -> Result<()> {
-    let mut insert = tx.prepare(
-        "INSERT INTO recipient_inbox (group_id, recipient, position, sequence, kind)
-         SELECT ?1, ?2, coalesce(max(position), 0) + 1, ?3, ?4
-         FROM recipient_inbox WHERE group_id = ?1 AND recipient = ?2",
-    )?;
-    for member in members {
-        let kind = match request.change {
-            Some(_) => "commit",
-            None if member == request.sender => continue,
-            None => "application",
-        };
-        insert.execute(params![group, member.identity_name(), sequence, kind])?;
-    }
-    if let Some(Change::Add { joiner, .. }) = request.change {
-        insert.execute(params![group, joiner.identity_name(), sequence, "welcome"])?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
