@@ -49,8 +49,6 @@ pub(crate) struct LinkSnapshot {
     pub fault: Option<&'static str>,
 }
 
-// The CLI has no debugger client yet.
-#[cfg_attr(not(test), allow(dead_code))]
 impl ScenarioRun {
     pub(crate) fn events(&self, after: u64, limit: usize) -> ScenarioResult<TracePage> {
         match &self.stores {

@@ -268,6 +268,14 @@ impl ScenarioRun {
         })
     }
 
+    pub(crate) fn id(&self) -> u64 {
+        self.run_id
+    }
+
+    pub(crate) fn is_terminal(&self) -> bool {
+        matches!(self.status, Status::Completed | Status::Failed)
+    }
+
     fn open_relay(&self) -> ScenarioResult<Relay> {
         Relay::open(
             &self.directory.0.join("relay.sqlite"),
@@ -276,7 +284,6 @@ impl ScenarioRun {
     }
 
     // Persist the observation first so a failed insert leaves the link unchanged.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn pause_link(&mut self, device: Device) -> ScenarioResult {
         if !self.scheduler.paused(device) {
             self.record_link(Observation::LinkPaused(device))?;
@@ -285,7 +292,6 @@ impl ScenarioRun {
         Ok(())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn resume_link(&mut self, device: Device) -> ScenarioResult {
         if self.scheduler.paused(device) {
             self.record_link(Observation::LinkResumed(device))?;
@@ -300,7 +306,7 @@ impl ScenarioRun {
     }
 
     pub(crate) fn step(&mut self) -> ScenarioResult<Status> {
-        if matches!(self.status, Status::Completed | Status::Failed) {
+        if self.is_terminal() {
             return Ok(self.status);
         }
         let (actors, relay) = self.stores.take().ok_or("missing scenario stores")?;

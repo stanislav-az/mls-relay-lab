@@ -20,7 +20,8 @@ The [durable queue guide](durable-queue.md) explains how `recipient_inbox` serve
 
 ## 3. Wire up the debugger
 
-- [ ] Expose run commands, snapshots, trace paging, and live notifications from the Rust API.
+- [x] Expose run commands, snapshots and trace paging through the [loopback HTTP API](architecture.md#debugger-interface).
+- [ ] Add WebSocket notifications for live updates.
 - [ ] In `visualization/src/`, render the relay projection, per-actor applied epochs and inbox positions, link state, and a scrollable event timeline. Let the user step the scenario and pause or resume a link.
 - [ ] Verify that opening the debugger after a run or disconnecting during a run leads to the same trace and final actor state as watching live.
 

@@ -1,6 +1,6 @@
 # MLS Relay Lab architecture
 
-**Status** · The Rust demo runs a scripted three-actor MLS scenario with SQLite-backed actors, atomic relay admission, durable recipient inboxes, and cumulative acknowledgments. A logical clock drives delivery retries and scripted link faults. The control API and browser debugger are planned.
+**Status** · The Rust demo runs a scripted three-actor MLS scenario with SQLite-backed actors, atomic relay admission, durable recipient inboxes, and cumulative acknowledgments. The loopback HTTP API supports stepping, link controls, snapshots and trace paging. Live notifications and the browser UI are planned.
 
 ## Current implementation
 
@@ -22,7 +22,7 @@ Actors apply each delivery and advance their cursor in one SQLite transaction. A
 
 ### Debugger reads
 
-The [in-process debugger](../server/src/scenario/debugger.rs) exposes two serializable views. Each run has a process-local ID and its own temporary databases. HTTP and live notifications are still planned.
+The [in-process debugger](../server/src/scenario/debugger.rs) exposes two serializable views. Each run has a process-local ID and its own temporary databases.
 
 - `ScenarioRun::snapshot()` holds exclusive access to the run between commands. A single relay read transaction captures the roster, epoch, latest accepted sequence, inbox and ACK positions, and `traceCursor`. Each actor reads its applied epoch, pending Commit ID and cursor together. The snapshot also reports each link's manual pause and effective fault for the current phase. Outstanding deliveries include applied positions with lost ACKs.
 - `ScenarioRun::events(after, limit)` reads the [durable trace](../server/src/relay/trace.rs) in ascending event-ID order. Start at zero. Pass `nextAfter` as the exclusive cursor for the next page while `hasMore` is true. An empty page preserves the supplied cursor. Zero-sized requests fail and larger requests are capped at 100 events. A snapshot cursor marks the end of the history visible at that boundary. Fetch from zero to display that history on first attachment.
@@ -100,15 +100,21 @@ Relay restart and full process restart are distinct test cases. The MVP's restar
 
 ## Debugger interface
 
-Use typed JSON over HTTP for control and snapshots, with WebSocket notifications for live updates. Start with the existing TypeScript package and add a UI framework only when the debugger warrants it.
+From `server/`, `cargo run` still plays the CLI demo and exits. Run `cargo run -- --serve` to start the [HTTP API](../server/src/api.rs) on `127.0.0.1:3000`. Supply a different port with `--serve 8080`, or use `--serve 0` to select an available port. In an interactive terminal, press Enter to finish in-flight requests and remove temporary runs. Abrupt process termination can leave temporary directories behind.
+
+The [run registry](../server/src/api/runs.rs) serializes reads and commands separately for each run. Tokio's blocking pool runs SQLite and OpenMLS operations. A command and its resulting snapshot hold the same run lock. Concurrent requests for other runs can proceed independently. Completed and failed runs remain readable until the server stops.
 
 | Endpoint | Contract |
 | --- | --- |
-| `POST /runs` | Create a fresh run from a named scenario and return its ID. |
-| `POST /runs/{runId}/commands` | Apply an allowed scenario command such as step, pause a link, or resume a link. Return the command outcome. |
+| `POST /runs` | Send `{"scenario":"demo"}`. Returns HTTP 201 and a numeric `runId`. |
+| `POST /runs/{runId}/commands` | Send `{"type":"step"}`, `{"type":"pauseLink","device":"charlie"}` or `{"type":"resumeLink","device":"charlie"}`. Returns the resulting snapshot. |
 | `GET /runs/{runId}` | Return actor and relay state, link states, and a trace cursor from a consistent snapshot. |
-| `GET /runs/{runId}/events?after={eventId}` | Read a bounded page of durable trace events in ascending event-ID order. |
-| `GET /runs/{runId}/live` | Upgrade to a WebSocket that signals new trace events. Reconnect and catch up using the HTTP cursor. |
+| `GET /runs/{runId}/events?after={eventId}&limit=100` | Read an ascending page of durable events. Defaults to `after=0` and `limit=100`. |
+| `GET /runs/{runId}/live` | Planned WebSocket notifications. Reconnect and catch up using the HTTP cursor. |
+
+POST requests require `Content-Type: application/json` and accept up to 4096 bytes. Device names are `alice`, `bob` and `charlie`. Repeating a link setting has no effect. Every accepted step advances a tick, so read the snapshot after a lost response before deciding to step again.
+
+Errors use a fixed JSON shape such as `{"error":{"code":"run_not_found"}}`. Unknown runs return 404, commands on terminal runs return 409, and internal failures return 500 without provider diagnostics. Invalid IDs, devices, scenarios and paging parameters return 400. JSON errors use 400 for malformed syntax, 413 for oversized bodies, 415 for missing or unsupported media types and 422 for an invalid request shape.
 
 Trace events include a per-run event ID, logical tick, event kind, and relevant group sequence, submission ID, actor, inbox position, and epoch values. The event ID orders observations, while the inbox position orders MLS processing for one recipient. The timeline distinguishes prepared, admitted, stale, attempted, blocked, applied, duplicate, and acknowledged events. On reconnect, open the live socket before fetching historical events, then fetch again on a notification or observed gap. The browser tracks its last rendered event ID and treats the durable event feed as authoritative.
 
