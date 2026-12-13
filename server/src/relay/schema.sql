@@ -26,7 +26,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS winning_commit
     ON submissions (group_id, base_epoch)
     WHERE sequence IS NOT NULL AND operation <> 'application';
 
-CREATE TABLE IF NOT EXISTS inbox (
+-- Each recipient has an independently ordered inbox per group.
+-- Unacknowledged rows form the relay's transactional outbox.
+CREATE TABLE IF NOT EXISTS recipient_inbox (
     group_id BLOB NOT NULL,
     recipient TEXT NOT NULL,
     position INTEGER NOT NULL CHECK (position > 0),
@@ -43,7 +45,7 @@ CREATE TABLE IF NOT EXISTS acknowledgments (
     recipient TEXT NOT NULL,
     position INTEGER NOT NULL,
     PRIMARY KEY (group_id, recipient),
-    FOREIGN KEY (group_id, recipient, position) REFERENCES inbox
+    FOREIGN KEY (group_id, recipient, position) REFERENCES recipient_inbox
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -55,6 +57,6 @@ CREATE TABLE IF NOT EXISTS events (
     submission_id TEXT NOT NULL,
     recipient TEXT,
     position INTEGER,
-    FOREIGN KEY (group_id, recipient, position) REFERENCES inbox,
+    FOREIGN KEY (group_id, recipient, position) REFERENCES recipient_inbox,
     FOREIGN KEY (group_id, sender, submission_id) REFERENCES submissions
 );

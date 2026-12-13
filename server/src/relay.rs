@@ -5,8 +5,8 @@ use crate::submission::{Candidate, Change, Device};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::{collections::BTreeSet, error::Error, path::Path, time::Duration};
 
-mod inbox;
-pub(crate) use inbox::DeliveryEvent;
+mod recipient_inbox;
+pub(crate) use recipient_inbox::DeliveryEvent;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -90,7 +90,6 @@ impl Relay {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("relay/schema.sql"))?;
-        inbox::upgrade_events(&tx)?;
         tx.execute(
             "INSERT INTO groups (group_id, epoch, members) VALUES (?1, 0, ?2)",
             params![group_id, serde_json::to_vec(&[creator])?],
@@ -107,11 +106,7 @@ impl Relay {
             [group_id],
             |_| Ok(()),
         )?;
-        let mut relay = Self::connect(connection, group_id)?;
-        let tx = relay.connection.transaction()?;
-        inbox::upgrade_events(&tx)?;
-        tx.commit()?;
-        Ok(relay)
+        Self::connect(connection, group_id)
     }
 
     fn connect(connection: Connection, group_id: &[u8]) -> Result<Self> {
@@ -242,7 +237,7 @@ impl Relay {
             self.connection.query_row(
                 "SELECT position, sender, kind,
                     CASE kind WHEN 'welcome' THEN welcome ELSE payload END
-             FROM inbox JOIN submissions USING (group_id, sequence)
+             FROM recipient_inbox JOIN submissions USING (group_id, sequence)
              WHERE group_id = ?1 AND sequence = ?2 AND recipient = ?3",
                 params![self.group_id, sequence, recipient.identity_name()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -312,9 +307,9 @@ fn enqueue(
     members: BTreeSet<Device>,
 ) -> Result<()> {
     let mut insert = tx.prepare(
-        "INSERT INTO inbox (group_id, recipient, position, sequence, kind)
+        "INSERT INTO recipient_inbox (group_id, recipient, position, sequence, kind)
          SELECT ?1, ?2, coalesce(max(position), 0) + 1, ?3, ?4
-         FROM inbox WHERE group_id = ?1 AND recipient = ?2",
+         FROM recipient_inbox WHERE group_id = ?1 AND recipient = ?2",
     )?;
     for member in members {
         let kind = match request.change {

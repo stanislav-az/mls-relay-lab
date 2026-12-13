@@ -39,7 +39,7 @@ fn assert_projection(relay: &Relay, epoch: u64, members: &[Device]) -> Result<()
 fn assert_counts(relay: &Relay, receipts: u64, envelopes: u64, deliveries: u64) -> Result<()> {
     let counts: (u64, u64, u64, u64) = relay.connection.query_row(
         "SELECT count(*), count(sequence),
-                (SELECT count(*) FROM inbox WHERE group_id = ?1),
+                (SELECT count(*) FROM recipient_inbox WHERE group_id = ?1),
                 (SELECT count(*) FROM events WHERE group_id = ?1)
          FROM submissions WHERE group_id = ?1",
         [&relay.group_id],
@@ -220,7 +220,7 @@ fn concurrent_commits_have_one_winner_and_replay_both_outcomes() -> Result<()> {
 }
 
 #[test]
-fn inbox_positions_follow_the_original_roster_across_removal() -> Result<()> {
+fn recipient_inbox_positions_follow_the_original_roster_across_removal() -> Result<()> {
     let directory = RunDirectory::new()?;
     let path = directory.0.join("relay.sqlite");
     let mut relay = Relay::create(&path, GROUP, Alice)?;
@@ -363,36 +363,5 @@ fn failed_ack_event_leaves_the_delivery_eligible_after_restart() -> Result<()> {
     assert_eq!(relay.pending(Bob, 0)?.unwrap().position, 1);
     assert!(relay.acknowledge(3, Bob, 1)?);
     assert!(relay.pending(Bob, 0)?.is_none());
-    Ok(())
-}
-
-#[test]
-fn reopening_an_admission_only_store_preserves_history_and_pending_work() -> Result<()> {
-    let directory = RunDirectory::new()?;
-    let path = directory.0.join("relay.sqlite");
-    let mut relay = Relay::create(&path, GROUP, Alice)?;
-    relay.submit(1, &Submission::commit("join", &add(Bob, 0)))?;
-    // Reproduce the event columns from before delivery tracing.
-    relay.connection.execute_batch(
-        "ALTER TABLE events RENAME TO original_events;
-         CREATE TABLE events (
-            event_id INTEGER PRIMARY KEY, tick INTEGER NOT NULL, kind TEXT NOT NULL,
-            group_id BLOB NOT NULL, sender TEXT NOT NULL, submission_id TEXT NOT NULL,
-            FOREIGN KEY (group_id, sender, submission_id) REFERENCES submissions
-         );
-         INSERT INTO events SELECT event_id, tick, kind, group_id, sender, submission_id
-         FROM original_events;",
-    )?;
-    drop(relay);
-    let mut relay = Relay::open(&path, GROUP)?;
-    let delivery = relay.pending(Bob, 0)?.unwrap();
-    relay.record_delivery(2, &delivery, DeliveryEvent::Attempted)?;
-    assert!(relay.acknowledge(2, Bob, delivery.position)?);
-    let count: u64 = relay.connection.query_row(
-        "SELECT count(*) FROM events WHERE submission_id = 'join'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(count, 3);
     Ok(())
 }

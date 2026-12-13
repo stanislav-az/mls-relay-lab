@@ -11,6 +11,8 @@ The [architecture](architecture.md) defines the delivery contract. Implement the
 
 ## 2. Build the durable relay
 
+The [durable queue guide](durable-queue.md) explains how `recipient_inbox` serves as the relay's transactional outbox and maps each recovery checkpoint to its expected outcome.
+
 - [x] Implement SQLite admission, recipient queueing, and retry receipts under the [ordering ADR](decisions/0001-single-ordering-authority.md).
 - [x] Dispatch pending inbox rows independently per recipient, retry deliveries, and persist cumulative acknowledgments. [Dispatch and recovery tests](../server/src/scenario/tests.rs)
 - [x] Exercise the normal SQLite admission path with [reopen tests](../server/src/relay/tests.rs) at checkpoints immediately before commit and after commit but before response or dispatch.

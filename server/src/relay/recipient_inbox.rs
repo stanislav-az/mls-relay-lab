@@ -2,7 +2,7 @@
 //! missing acknowledgment leaves the same row eligible on the next tick.
 
 use super::{Delivery, Device, Relay, Result};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub(crate) enum DeliveryEvent {
     Attempted,
@@ -26,23 +26,6 @@ impl DeliveryEvent {
     }
 }
 
-/// Admission-only databases have no recipient metadata on their events.
-/// Both columns are added in the caller's transaction.
-pub(super) fn upgrade_events(tx: &Transaction<'_>) -> Result<()> {
-    let legacy: bool = tx.query_row(
-        "SELECT NOT EXISTS (SELECT 1 FROM pragma_table_info('events') WHERE name = 'recipient')",
-        [],
-        |row| row.get(0),
-    )?;
-    if legacy {
-        tx.execute_batch(
-            "ALTER TABLE events ADD COLUMN recipient TEXT;
-             ALTER TABLE events ADD COLUMN position INTEGER;",
-        )?;
-    }
-    Ok(())
-}
-
 impl Relay {
     /// Offset zero selects the earliest unacknowledged row. A link can delay
     /// that row and attempt a later one without consuming either position.
@@ -50,7 +33,7 @@ impl Relay {
         let sequence = self
             .connection
             .query_row(
-                "SELECT sequence FROM inbox
+                "SELECT sequence FROM recipient_inbox
              WHERE group_id = ?1 AND recipient = ?2 AND position > coalesce((
                  SELECT position FROM acknowledgments WHERE group_id = ?1 AND recipient = ?2
              ), 0)
@@ -127,7 +110,7 @@ fn record(
     let inserted = connection.execute(
         "INSERT INTO events (tick, kind, group_id, sender, submission_id, recipient, position)
          SELECT ?1, ?2, group_id, sender, submission_id, recipient, position
-         FROM inbox JOIN submissions USING (group_id, sequence)
+         FROM recipient_inbox JOIN submissions USING (group_id, sequence)
          WHERE group_id = ?3 AND recipient = ?4 AND position = ?5",
         params![tick, kind, group, recipient.identity_name(), position],
     )?;
