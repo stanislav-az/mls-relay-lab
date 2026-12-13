@@ -2,7 +2,7 @@
 //! work, including retries, comes from SQLite. The harness supplies only the
 //! faults for this tick and retains the actors across relay restarts.
 
-use super::ScenarioResult;
+use super::{ScenarioResult, submit_application};
 use crate::actor::storage::{ActorStore, DeliveryOutcome, Winner};
 use crate::relay::{Delivery, DeliveryEvent, Payload, Relay};
 use crate::submission::Device::{self, *};
@@ -61,6 +61,19 @@ impl Actors {
         faults: &[(Device, Fault)],
     ) -> ScenarioResult<Attempts> {
         let group = GroupId::from_slice(relay.group_id());
+        // Recover sends before any recipient takes a turn, regardless of device order.
+        for (sender, store) in [
+            (Alice, &mut self.alice),
+            (Bob, &mut self.bob),
+            (Charlie, &mut self.charlie),
+        ] {
+            if faults.contains(&(sender, Fault::Offline)) {
+                continue;
+            }
+            for application in store.pending_applications(&group)? {
+                submit_application(relay, tick, sender, store, &application)?;
+            }
+        }
         let mut attempts = Attempts::new();
         for (recipient, store) in [
             (Alice, &mut self.alice),

@@ -40,7 +40,11 @@ flowchart TD
 | Recipient | `inbox_progress` | Through which position have I committed the corresponding OpenMLS changes? |
 | Relay | `acknowledgments` | Through which position has the recipient confirmed processing? |
 
-The sender saves its staged OpenMLS change and original Commit request in one local transaction. It merges the change when it processes its own winning echo. If a peer wins, it discards the candidate and applies the peer's Commit together. Application messages follow a shorter path. The actor encrypts locally and the driver submits the ciphertext directly. Only Commits have a durable sender-side pending request. [Actor storage](../server/src/actor/storage.rs) · [Scenario driver](../server/src/scenario.rs)
+The sender saves its staged OpenMLS change and original Commit request in one local transaction. It merges the change when it processes its own winning echo. If a peer wins, it discards the candidate and applies the peer's Commit together. [Actor storage](../server/src/actor/storage.rs)
+
+For application messages, the sender commits its ratchet update and an `application_outbox` row together. Each send gets a unique submission ID. While that ID is pending, preparing it again returns the original epoch and ciphertext. The driver normally submits immediately. At the start of each dispatch tick, online actors retry outstanding rows in preparation order. The demo reopens Alice's database before her first submission to exercise this path. [Scenario driver](../server/src/scenario.rs) · [Dispatcher](../server/src/scenario/dispatch.rs)
+
+An accepted or stale receipt retires the row. A stale message needs a new send decision at the current epoch. The outbox stores only the encrypted message and routing metadata. The driver must use a fresh ID for each new send, including after cleanup.
 
 ## Admission and routing
 
@@ -143,6 +147,9 @@ For each group and device in the trusted fixture, **relay acknowledged position 
 
 | Interruption | What survives and how work resumes |
 | --- | --- |
+| Before application preparation commits | The sender ratchet update and outbox insert roll back together. |
+| After preparation, before submission | The sender recovers the original ID, epoch and ciphertext from its outbox. |
+| After admission, before sender cleanup | The sender resubmits the saved request and recovers the same receipt without queuing another delivery. |
 | Before admission commits | SQLite rolls back the proposed projection, receipt, envelope, deliveries and event. Retrying can claim the next sequence and positions without gaps. |
 | After admission commits, before response or dispatch | The original receipt and all deliveries survive. An identical resubmission returns the saved outcome. The dispatcher can discover the rows independently. |
 | During actor processing, before local commit | The MLS mutation and cursor roll back together. The same delivery remains eligible. |

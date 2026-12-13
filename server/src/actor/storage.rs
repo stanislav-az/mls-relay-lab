@@ -56,6 +56,23 @@ impl<'tx> OpenMlsProvider for Provider<'tx> {
 
 pub(crate) struct ActorStore(Connection);
 
+/// The immutable request body survives changes to the actor's current epoch.
+pub(crate) struct PendingApplication {
+    pub id: String,
+    pub epoch: u64,
+    pub ciphertext: Vec<u8>,
+}
+
+impl PendingApplication {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            epoch: row.get(1)?,
+            ciphertext: row.get(2)?,
+        })
+    }
+}
+
 impl ActorStore {
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let mut connection = Connection::open(path)?;
@@ -186,6 +203,65 @@ impl ActorStore {
             identity,
             membership,
         })
+    }
+
+    /// One ID identifies one send. While pending, retries reuse the original
+    /// envelope without touching the sender ratchet, even after an epoch change.
+    pub(crate) fn prepare_application(
+        &mut self,
+        group_id: &GroupId,
+        id: &str,
+        plaintext: &[u8],
+    ) -> Result<PendingApplication> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(saved) = tx
+            .query_row(
+                "SELECT submission_id, epoch, ciphertext FROM application_outbox
+                 WHERE group_id = ?1 AND submission_id = ?2",
+                params![group_id.as_slice(), id],
+                PendingApplication::from_row,
+            )
+            .optional()?
+        {
+            return Ok(saved);
+        }
+        let mut actor = Self::load(&tx, group_id)?;
+        let epoch = actor.group()?.epoch().as_u64();
+        let ciphertext = actor.encrypt(plaintext)?;
+        tx.execute(
+            "INSERT INTO application_outbox (group_id, submission_id, epoch, ciphertext)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![group_id.as_slice(), id, epoch, ciphertext],
+        )?;
+        tx.commit()?;
+        Ok(PendingApplication {
+            id: id.to_owned(),
+            epoch,
+            ciphertext,
+        })
+    }
+
+    pub(crate) fn complete_application(&mut self, group_id: &GroupId, id: &str) -> Result<bool> {
+        let num_deleted = self.0.execute(
+            "DELETE FROM application_outbox WHERE group_id = ?1 AND submission_id = ?2",
+            params![group_id.as_slice(), id],
+        )?;
+        Ok(num_deleted == 1)
+    }
+
+    /// Read in preparation order and release the SQLite statement before sending.
+    pub(crate) fn pending_applications(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Vec<PendingApplication>> {
+        let mut statement = self.0.prepare(
+            "SELECT submission_id, epoch, ciphertext FROM application_outbox
+             WHERE group_id = ?1 ORDER BY rowid",
+        )?;
+        let rows = statement.query_map([group_id.as_slice()], PendingApplication::from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Submit or retry the exact request saved alongside the staged Commit.
@@ -592,5 +668,6 @@ mod tests {
         Ok(())
     }
     mod inbox;
+    mod outbox;
     mod pending;
 }

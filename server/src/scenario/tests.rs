@@ -1,6 +1,149 @@
 use super::*;
 
 #[test]
+fn online_sender_recovers_unsent_applications_in_preparation_order() -> ScenarioResult {
+    let directory = RunDirectory::new()?;
+    let (group, mut actors, mut relay) = setup(&directory.0)?;
+    add_bob(&group, &mut actors, &mut relay)?;
+    let first = actors.bob.prepare_application(&group, "z", b"first")?;
+    actors.bob.prepare_application(&group, "a", b"second")?;
+    actors.bob = actors.bob.reopen()?;
+    assert!(
+        actors
+            .dispatch(&mut relay, 2, &[(Bob, Offline)])?
+            .is_empty()
+    );
+    assert!(relay.pending(Alice, 0)?.is_none());
+    assert_eq!(actors.bob.pending_applications(&group)?.len(), 2);
+
+    actors.dispatch(&mut relay, 3, &[(Alice, Offline)])?;
+    assert!(actors.bob.pending_applications(&group)?.is_empty());
+    let delivery = relay.pending(Alice, 0)?.unwrap();
+    assert!(
+        matches!(delivery.payload, crate::relay::Payload::Application(saved) if saved == first.ciphertext)
+    );
+    check_message(&actors.dispatch(&mut relay, 4, &[])?, Alice, b"first")?;
+    check_message(&actors.dispatch(&mut relay, 5, &[])?, Alice, b"second")?;
+    assert!(actors.dispatch(&mut relay, 6, &[])?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn lost_application_response_recovers_original_receipt_after_epoch_advance() -> ScenarioResult {
+    let directory = RunDirectory::new()?;
+    let (group, mut actors, mut relay) = setup(&directory.0)?;
+    add_bob(&group, &mut actors, &mut relay)?;
+    let saved = actors
+        .alice
+        .prepare_application(&group, "hello", b"hello")?;
+    let original = relay.submit(
+        2,
+        &Submission::application(&saved.id, Alice, saved.epoch, &saved.ciphertext),
+    )?;
+    assert_eq!(original, Outcome::Accepted { sequence: 2 });
+    drop(saved);
+    // Alice misses the receipt. Bob advances the relay before she retries.
+    actors.bob.prepare(&group, "update", |bob| {
+        Ok((bob.prepare_self_update()?, Change::SelfUpdate))
+    })?;
+    accepted(submit_pending(&mut relay, 3, &actors.bob, &group)?)?;
+    let attempts = actors.dispatch(&mut relay, 3, &[(Alice, Offline)])?;
+    check_message(&attempts, Bob, b"hello")?;
+    drop(relay);
+    let mut relay = Relay::open(&directory.0.join("relay.sqlite"), group.as_slice())?;
+    actors.alice = actors.alice.reopen()?;
+    let pending = actors.alice.pending_applications(&group)?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        submit_application(&mut relay, 4, Alice, &mut actors.alice, &pending[0])?,
+        original
+    );
+    assert!(actors.alice.pending_applications(&group)?.is_empty());
+    actors.dispatch(&mut relay, 4, &[])?;
+    check_epoch(&group, 2, &mut [&mut actors.alice, &mut actors.bob])?;
+    assert_eq!(actors.bob.applied_through(&group)?, 3);
+    assert!(relay.pending(Bob, 0)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn failed_admission_keeps_the_original_application_for_retry() -> ScenarioResult {
+    let directory = RunDirectory::new()?;
+    let (group, mut actors, mut relay) = setup(&directory.0)?;
+    add_bob(&group, &mut actors, &mut relay)?;
+    let db = rusqlite::Connection::open(directory.0.join("relay.sqlite"))?;
+    db.execute_batch(
+        "CREATE TRIGGER fail_admission BEFORE INSERT ON events
+         BEGIN SELECT RAISE(ABORT, 'admission interrupted'); END;",
+    )?;
+    let error = actors
+        .send(&mut relay, 2, "hello", Alice, b"hello")
+        .unwrap_err();
+    assert!(error.to_string().contains("admission interrupted"));
+    db.execute_batch("DROP TRIGGER fail_admission")?;
+    assert!(relay.pending(Bob, 0)?.is_none());
+    actors.alice = actors.alice.reopen()?;
+    let pending = actors.alice.pending_applications(&group)?;
+    assert_eq!(pending.len(), 1);
+    let retry = actors.send(&mut relay, 3, "hello", Alice, b"hello")?;
+    assert!(retry == pending[0].ciphertext);
+    assert!(actors.alice.pending_applications(&group)?.is_empty());
+    check_message(&actors.dispatch(&mut relay, 3, &[])?, Bob, b"hello")?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_cleanup_retries_admitted_application_without_duplicate_delivery() -> ScenarioResult {
+    let directory = RunDirectory::new()?;
+    let (group, mut actors, mut relay) = setup(&directory.0)?;
+    add_bob(&group, &mut actors, &mut relay)?;
+    let db = rusqlite::Connection::open(directory.0.join("alice.sqlite"))?;
+    db.execute_batch(
+        "CREATE TRIGGER fail_cleanup BEFORE DELETE ON application_outbox
+         BEGIN SELECT RAISE(ABORT, 'cleanup interrupted'); END;",
+    )?;
+    let error = actors
+        .send(&mut relay, 2, "hello", Alice, b"hello")
+        .unwrap_err();
+    assert!(error.to_string().contains("cleanup interrupted"));
+    assert_eq!(relay.pending(Bob, 0)?.unwrap().position, 2);
+    db.execute_batch("DROP TRIGGER fail_cleanup")?;
+    drop(db);
+    actors.alice = actors.alice.reopen()?;
+    assert_eq!(actors.alice.pending_applications(&group)?.len(), 1);
+    check_message(&actors.dispatch(&mut relay, 3, &[])?, Bob, b"hello")?;
+    assert!(actors.alice.pending_applications(&group)?.is_empty());
+    assert!(relay.pending(Bob, 0)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn unsubmitted_application_becomes_stale_and_is_retired_without_reencrypting() -> ScenarioResult {
+    let directory = RunDirectory::new()?;
+    let (group, mut actors, mut relay) = setup(&directory.0)?;
+    add_bob(&group, &mut actors, &mut relay)?;
+    actors.alice.prepare_application(&group, "late", b"late")?;
+    actors.bob.prepare(&group, "update", |bob| {
+        Ok((bob.prepare_self_update()?, Change::SelfUpdate))
+    })?;
+    accepted(submit_pending(&mut relay, 2, &actors.bob, &group)?)?;
+    actors.alice = actors.alice.reopen()?;
+    actors.dispatch(&mut relay, 3, &[])?;
+    check_epoch(&group, 2, &mut [&mut actors.alice, &mut actors.bob])?;
+    assert!(actors.alice.pending_applications(&group)?.is_empty());
+    let db = rusqlite::Connection::open(directory.0.join("relay.sqlite"))?;
+    let stale: bool = db.query_row(
+        "SELECT sequence IS NULL AND base_epoch = 1 FROM submissions
+         WHERE sender = 'alice' AND submission_id = 'late'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(stale);
+    assert!(actors.dispatch(&mut relay, 4, &[])?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn scenario_recovers_all_three_devices_from_sqlite() -> ScenarioResult {
     let directory = RunDirectory::new()?;
     let group = run_in(&directory.0)?;

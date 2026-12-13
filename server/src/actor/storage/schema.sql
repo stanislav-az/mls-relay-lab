@@ -10,9 +10,18 @@ CREATE TABLE IF NOT EXISTS inbox_progress (
   position INTEGER NOT NULL CHECK(position >= 0)
 );
 
--- Actor outbox - Recover and retry a prepared Commit.
+-- Actor outbox for commits - Recover and retry a prepared Commit.
 CREATE TABLE IF NOT EXISTS pending_submission (
   group_id BLOB PRIMARY KEY NOT NULL,
   submission_id TEXT NOT NULL,
   candidate BLOB NOT NULL
+);
+
+-- Actor outbox for application messages - Recover and retry a prepared ciphertext.
+CREATE TABLE IF NOT EXISTS application_outbox (
+  group_id BLOB NOT NULL,
+  submission_id TEXT NOT NULL,
+  epoch INTEGER NOT NULL CHECK(epoch >= 0),
+  ciphertext BLOB NOT NULL,
+  PRIMARY KEY (group_id, submission_id)
 );

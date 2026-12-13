@@ -4,7 +4,7 @@
 mod dispatch;
 
 use crate::actor::ActorError;
-use crate::actor::storage::{ActorStore, DeliveryOutcome};
+use crate::actor::storage::{ActorStore, DeliveryOutcome, PendingApplication};
 use crate::relay::{Outcome, Relay, Submission};
 use crate::run_directory::RunDirectory;
 use crate::submission::{
@@ -57,6 +57,31 @@ fn accepted(outcome: Outcome) -> ScenarioResult {
     }
 }
 
+/// Only accepted and stale submissions have durable relay receipts. An
+/// interrupted submit or cleanup leaves the original request available.
+fn submit_application(
+    relay: &mut Relay,
+    tick: u64,
+    sender: Device,
+    store: &mut ActorStore,
+    application: &PendingApplication,
+) -> ScenarioResult<Outcome> {
+    let request = Submission::application(
+        &application.id,
+        sender,
+        application.epoch,
+        &application.ciphertext,
+    );
+    let outcome = relay.submit(tick, &request)?;
+    match outcome {
+        Outcome::Accepted { .. } | Outcome::Stale => {
+            store.complete_application(&GroupId::from_slice(relay.group_id()), &application.id)?;
+            Ok(outcome)
+        }
+        other => Err(format!("unexpected application outcome {other:?}").into()),
+    }
+}
+
 impl Actors {
     fn send(
         &mut self,
@@ -72,14 +97,15 @@ impl Actors {
             Bob => &mut self.bob,
             Charlie => &mut self.charlie,
         };
-        let (epoch, ciphertext) = store.local(&group, |actor| {
-            Ok((actor.group()?.epoch().as_u64(), actor.encrypt(plaintext)?))
-        })?;
-        accepted(relay.submit(
+        let application = store.prepare_application(&group, id, plaintext)?;
+        accepted(submit_application(
+            relay,
             tick,
-            &Submission::application(id, sender, epoch, &ciphertext),
+            sender,
+            store,
+            &application,
         )?)?;
-        Ok(ciphertext)
+        Ok(application.ciphertext)
     }
 }
 
@@ -169,7 +195,12 @@ fn run_in(directory: &Path) -> ScenarioResult<GroupId> {
     println!("Alice created a group at epoch 0 with one member.");
     add_bob(&group, &mut actors, &mut relay)?;
     let hello = b"Hello, Bob!";
-    let first = actors.send(&mut relay, 2, "hello", Alice, hello)?;
+    // Interrupt the send before admission. Dispatch rediscovers it from SQLite.
+    let first = actors
+        .alice
+        .prepare_application(&group, "hello", hello)?
+        .ciphertext;
+    actors.alice = actors.alice.reopen()?;
     check_message(&actors.dispatch(&mut relay, 2, &[])?, Bob, hello)?;
     println!("Bob joined at epoch 1 and decrypted Alice's message.");
 

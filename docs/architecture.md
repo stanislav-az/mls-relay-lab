@@ -75,6 +75,8 @@ To tolerate reordered arrivals, actors apply only the next inbox position. An ah
 
 The actor store commits OpenMLS changes and inbox progress on one SQLite connection. The storage decision also describes a future SQLx integration. [ADR 0003](decisions/0003-actor-storage.md)
 
+Each actor commits its sender ratchet update and outgoing application ciphertext together in its own SQLite database. Before delivery attempts, the dispatcher retries pending sends from online actors using their saved submission IDs, epochs and ciphertexts. Accepted and stale receipts retire the corresponding outbox rows. A stale send requires a fresh decision about the new membership.
+
 The relay's `recipient_inbox` table is an ordered inbox for each device. Rows beyond each device's acknowledged position form the relay's transactional outbox. Admission commits the envelope, routing projection, receipt, recipient rows and event together. After a restart the dispatcher reads pending rows from SQLite. The [durable queue guide](durable-queue.md) follows the demo through admission, lost acknowledgments, reordered delivery and crash recovery.
 
 A submission ID is scoped to the group and sender. Look up a prior outcome before evaluating the current epoch. Identical retries return that outcome and allocate no new deliveries. An existing ID presented with a different epoch, target, or payload returns an idempotency conflict. Persist both accepted and terminal stale outcomes. Retry transient storage failures with the same submission ID.
