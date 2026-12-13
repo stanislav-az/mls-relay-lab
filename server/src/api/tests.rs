@@ -1,4 +1,6 @@
 //! Exercise the real HTTP parser, router and JSON boundary over loopback.
+mod live;
+
 use super::*;
 use serde_json::{Value, json};
 use std::{

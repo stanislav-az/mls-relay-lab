@@ -235,6 +235,7 @@ fn failed_runs_remain_readable_without_exposing_diagnostics() -> ScenarioResult 
     let snapshot = run.snapshot()?;
     let page = run.events(0, 100)?;
     assert_eq!(snapshot.status, Status::Failed);
+    assert_eq!(run.trace_cursor()?, snapshot.trace_cursor);
     assert_eq!(snapshot.trace_cursor, page.next_after);
     assert_eq!(snapshot.relay.epoch, 0);
     assert_eq!(

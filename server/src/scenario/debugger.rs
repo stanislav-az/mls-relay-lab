@@ -50,6 +50,14 @@ pub(crate) struct LinkSnapshot {
 }
 
 impl ScenarioRun {
+    /// Recover the last durable cursor even if a failed step closed the stores.
+    pub(crate) fn trace_cursor(&self) -> ScenarioResult<u64> {
+        match &self.stores {
+            Some((_, relay)) => relay.trace_cursor(),
+            None => self.open_relay()?.trace_cursor(),
+        }
+    }
+
     pub(crate) fn events(&self, after: u64, limit: usize) -> ScenarioResult<TracePage> {
         match &self.stores {
             Some((_, relay)) => relay.events(after, limit),

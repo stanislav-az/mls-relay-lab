@@ -1,11 +1,11 @@
 //! Loopback control API for the fixture. Only the debugger projections and
 //! fixed error codes cross this boundary, never storage or provider errors.
 
+mod live;
 mod runs;
 
 use crate::relay::TracePage;
 use crate::scenario::debugger::Snapshot;
-use crate::submission::Device;
 use axum::{
     Json, Router,
     extract::{
@@ -53,6 +53,7 @@ fn router() -> Router {
         .route("/runs/{run_id}", get(snapshot))
         .route("/runs/{run_id}/commands", post(command))
         .route("/runs/{run_id}/events", get(events))
+        .route("/runs/{run_id}/live", get(live::upgrade))
         .fallback(|| async { ApiError::RouteNotFound })
         .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
         .layer(DefaultBodyLimit::max(4096))
@@ -112,10 +113,10 @@ async fn create(
 
 async fn snapshot(State(runs): State<Runs>, path: RunPath) -> Result<Json<Snapshot>, ApiError> {
     let Path(id) = path.map_err(|_| ApiError::InvalidRunId)?;
-    runs.execute(id, |run| {
-        run.snapshot().map(Json).map_err(|_| ApiError::Internal)
-    })
-    .await
+    runs.get(id)
+        .await?
+        .execute(|run| run.snapshot().map(Json).map_err(|_| ApiError::Internal))
+        .await
 }
 
 async fn command(
@@ -125,22 +126,7 @@ async fn command(
 ) -> Result<Json<Snapshot>, ApiError> {
     let Path(id) = path.map_err(|_| ApiError::InvalidRunId)?;
     let Json(command) = request.map_err(ApiError::Json)?;
-    runs.execute(id, move |run| {
-        if run.is_terminal() {
-            return Err(ApiError::RunFinished);
-        }
-        let device =
-            |name: String| Device::from_identity(name.as_bytes()).ok_or(ApiError::InvalidDevice);
-        match command {
-            Command::Step {} => run.step().map(|_| ()),
-            Command::PauseLink { device: name } => run.pause_link(device(name)?),
-            Command::ResumeLink { device: name } => run.resume_link(device(name)?),
-        }
-        .map_err(|_| ApiError::Internal)?;
-        // Return this command's result before another command can advance the run.
-        run.snapshot().map(Json).map_err(|_| ApiError::Internal)
-    })
-    .await
+    runs.get(id).await?.command(command).await.map(Json)
 }
 
 async fn events(
@@ -154,20 +140,24 @@ async fn events(
     if limit == 0 {
         return Err(ApiError::InvalidPage);
     }
-    runs.execute(id, move |run| {
-        run.events(page.after, limit)
-            .map(Json)
-            .map_err(|_| ApiError::Internal)
-    })
-    .await
+    runs.get(id)
+        .await?
+        .execute(move |run| {
+            run.events(page.after, limit)
+                .map(Json)
+                .map_err(|_| ApiError::Internal)
+        })
+        .await
 }
 
+#[derive(Debug)]
 enum ApiError {
     Json(JsonRejection),
     UnknownScenario,
     InvalidDevice,
     InvalidRunId,
     InvalidPage,
+    InvalidUpgrade,
     RunNotFound,
     RunFinished,
     RouteNotFound,
@@ -184,6 +174,7 @@ impl IntoResponse for ApiError {
             InvalidDevice => (StatusCode::BAD_REQUEST, "invalid_device"),
             InvalidRunId => (StatusCode::BAD_REQUEST, "invalid_run_id"),
             InvalidPage => (StatusCode::BAD_REQUEST, "invalid_page"),
+            InvalidUpgrade => (StatusCode::BAD_REQUEST, "invalid_upgrade"),
             RunNotFound => (StatusCode::NOT_FOUND, "run_not_found"),
             RunFinished => (StatusCode::CONFLICT, "run_finished"),
             RouteNotFound => (StatusCode::NOT_FOUND, "route_not_found"),

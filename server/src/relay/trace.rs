@@ -50,6 +50,14 @@ pub(crate) struct TraceEvent {
 }
 
 impl Relay {
+    pub(crate) fn trace_cursor(&self) -> Result<u64> {
+        Ok(self.connection.query_row(
+            "SELECT coalesce(max(event_id), 0) FROM events WHERE group_id = ?1",
+            [&self.group_id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn prepared(&self, tick: u64, request: &Submission<'_>) -> Result<()> {
         let (operation, target, _) = request.routing();
         self.connection.execute(

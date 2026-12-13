@@ -1,6 +1,6 @@
 # MLS Relay Lab architecture
 
-**Status** · The Rust demo runs a scripted three-actor MLS scenario with SQLite-backed actors, atomic relay admission, durable recipient inboxes, and cumulative acknowledgments. The loopback HTTP API supports stepping, link controls, snapshots and trace paging. Live notifications and the browser UI are planned.
+**Status** · The Rust demo runs a scripted three-actor MLS scenario with SQLite-backed actors, atomic relay admission, durable recipient inboxes, and cumulative acknowledgments. The loopback API supports stepping, link controls, snapshots, trace paging and WebSocket notifications. The browser UI is planned.
 
 ## Current implementation
 
@@ -110,13 +110,22 @@ The [run registry](../server/src/api/runs.rs) serializes reads and commands sepa
 | `POST /runs/{runId}/commands` | Send `{"type":"step"}`, `{"type":"pauseLink","device":"charlie"}` or `{"type":"resumeLink","device":"charlie"}`. Returns the resulting snapshot. |
 | `GET /runs/{runId}` | Return actor and relay state, link states, and a trace cursor from a consistent snapshot. |
 | `GET /runs/{runId}/events?after={eventId}&limit=100` | Read an ascending page of durable events. Defaults to `after=0` and `limit=100`. |
-| `GET /runs/{runId}/live` | Planned WebSocket notifications. Reconnect and catch up using the HTTP cursor. |
+| `GET /runs/{runId}/live` | Upgrade to a notification-only WebSocket for this run. The first message reports the latest committed event ID. |
 
 POST requests require `Content-Type: application/json` and accept up to 4096 bytes. Device names are `alice`, `bob` and `charlie`. Repeating a link setting has no effect. Every accepted step advances a tick, so read the snapshot after a lost response before deciding to step again.
 
 Errors use a fixed JSON shape such as `{"error":{"code":"run_not_found"}}`. Unknown runs return 404, commands on terminal runs return 409, and internal failures return 500 without provider diagnostics. Invalid IDs, devices, scenarios and paging parameters return 400. JSON errors use 400 for malformed syntax, 413 for oversized bodies, 415 for missing or unsupported media types and 422 for an invalid request shape.
 
-Trace events include a per-run event ID, logical tick, event kind, and relevant group sequence, submission ID, actor, inbox position, and epoch values. The event ID orders observations, while the inbox position orders MLS processing for one recipient. The timeline distinguishes prepared, admitted, stale, attempted, blocked, applied, duplicate, and acknowledged events. On reconnect, open the live socket before fetching historical events, then fetch again on a notification or observed gap. The browser tracks its last rendered event ID and treats the durable event feed as authoritative.
+Trace events include a per-run event ID, logical tick, event kind, and relevant group sequence, submission ID, actor, inbox position, and epoch values. The event ID orders observations, while the inbox position orders MLS processing for one recipient. The timeline distinguishes prepared, admitted, stale, attempted, blocked, applied, duplicate, and acknowledged events.
+
+### Live updates and reconnects
+
+The [WebSocket handler](../server/src/api/live.rs) subscribes before accepting the upgrade. It sends a JSON text frame such as `{"type":"eventsAvailable","latestEventId":42}` immediately on connection, including zero for an empty run. Further frames report advances of the durable cursor. The run publishes under its command lock. Socket writes happen outside that lock and slow clients can receive a single update covering multiple commands. A write that stalls for ten seconds ends the connection. Commands still go through HTTP.
+
+1. Connect the socket before fetching the snapshot and event history. Keep the highest advertised ID, including any notifications received during HTTP requests.
+2. Read pages starting at the last rendered event ID for this run, or zero on first attachment. Advance the cursor only as rows are rendered. Continue while `hasMore` is true or a higher advertised ID is outstanding.
+3. Refresh the snapshot after catching up. If its `traceCursor` is ahead, fetch again. Ignore duplicate or older hints.
+4. On disconnect, repeat with the saved cursor. The [reconnect tests](../server/src/api/tests/live.rs) cover missed events across relay restart and attachment after completion.
 
 ## Matrix connection
 
