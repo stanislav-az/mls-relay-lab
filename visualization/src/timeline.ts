@@ -65,12 +65,8 @@ export function timeline() {
   const rows = byId<HTMLTableSectionElement>("events");
 
   function followLatest() {
-    if (follow.checked) scroll.scrollTop = scroll.scrollHeight;
+    if (follow.checked) scroll.scrollTop = 0;
   }
-
-  // On late attachment the initial pages arrive while the workspace is still
-  // hidden. Its scroll height becomes available when the snapshot is shown.
-  new ResizeObserver(followLatest).observe(scroll);
 
   function update(events: TraceEvent[]) {
     const fragment = document.createDocumentFragment();
@@ -78,9 +74,20 @@ export function timeline() {
       if (kind.value && event.kind !== kind.value) continue;
       if (device.value && ![event.actor, event.sender, event.recipient, event.target]
           .some(name => name === device.value)) continue;
-      fragment.append(rowFor(event));
+      fragment.prepend(rowFor(event));
     }
-    rows.append(fragment);
+
+    // Pages arrive in ascending ID order. Put the reversed page above older rows.
+    if (!follow.checked && rows.rows.length && fragment.childElementCount) {
+      // Keep the same events in view as new rows push them down.
+      const previousTop = scroll.scrollTop;
+      const previousHeight = rows.offsetHeight;
+      rows.prepend(fragment);
+      scroll.scrollTop = previousTop + (rows.offsetHeight - previousHeight);
+    } else {
+      rows.prepend(fragment);
+      followLatest();
+    }
     const shown = rows.rows.length;
     byId("count").textContent = shown === history.length ? String(shown) : `${shown} / ${history.length}`;
     byId("empty").hidden = shown > 0;
@@ -88,7 +95,6 @@ export function timeline() {
       byId("empty-title").textContent = "No matching events";
       byId("empty-help").textContent = "Change the device or event filter to show more of the trace.";
     }
-    followLatest();
   }
 
   device.onchange = kind.onchange = () => {
