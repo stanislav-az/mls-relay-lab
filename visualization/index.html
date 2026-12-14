@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MLS Relay Lab</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script type="module" src="/assets/main.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="3.5"/></symbol>
+    <symbol id="resume" viewBox="0 0 24 24"><path d="M6 4v16l13-8Z"/></symbol>
+    <symbol id="timeline" viewBox="0 0 24 24">
+      <path d="M5 8v8m5-10h10m-10 6h7m-7 6h10"/><circle cx="5" cy="6" r="2"/><circle cx="5" cy="18" r="2"/>
+    </symbol>
+  </svg>
+  <header>
+    <div class="wrap bar">
+      <div class="brand">
+        <svg viewBox="0 0 36 36" aria-hidden="true">
+          <rect width="36" height="36" rx="10" fill="currentColor" stroke="none"/>
+          <g stroke="white" fill="currentColor" stroke-width="2.2">
+            <path d="m10 23 8-14 8 14M10 23h16"/>
+            <circle cx="18" cy="10" r="3.1"/><circle cx="10" cy="24" r="3.1"/><circle cx="26" cy="24" r="3.1"/>
+          </g>
+        </svg>
+        MLS Relay Lab
+      </div>
+      <span class="run-id" id="run-id"></span>
+      <span id="connection" role="status">Connecting</span>
+      <button id="new-run" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New run
+      </button>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <p id="problem" role="alert" hidden></p>
+    <p id="loading" role="status">Opening the debugger…</p>
+    <noscript>Enable JavaScript to run the debugger.</noscript>
+    <div id="workspace" hidden>
+      <div class="controls">
+        <div>
+          <div class="heading">
+            <h1>Group lifecycle</h1>
+            <span id="status"></span>
+          </div>
+          <div class="progress" aria-live="polite">
+            <span id="tick"></span>
+            <span id="phase"></span>
+          </div>
+        </div>
+        <button id="step" class="primary" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5v14l11-7z" fill="currentColor"/><path d="M20 5v14"/></svg>
+          Step
+        </button>
+      </div>
+      <section class="network panel" aria-label="Relay and device state">
+        <div class="relay">
+          <h2>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/>
+              <path d="M7 6.5h.2M7 17.5h.2" stroke-width="2.5"/>
+            </svg>
+            Delivery Service
+          </h2>
+          <dl>
+            <div><dt>Relay epoch</dt><dd id="epoch"></dd></div>
+            <div><dt>Sequence</dt><dd id="sequence"></dd></div>
+            <div><dt>Members</dt><dd id="members"></dd></div>
+          </dl>
+          <span id="agreement" title="Epoch authenticator agreement across members"></span>
+        </div>
+        <div class="actors" id="actors"></div>
+      </section>
+
+      <section class="panel trace" aria-labelledby="trace-title">
+        <div class="toolbar">
+          <h2 id="trace-title"><svg aria-hidden="true"><use href="#timeline"/></svg>Event timeline <span id="count">0</span></h2>
+          <select id="device-filter" aria-label="Filter by device">
+            <option value="">All devices</option>
+            <option value="alice">Alice</option>
+            <option value="bob">Bob</option>
+            <option value="charlie">Charlie</option>
+          </select>
+          <select id="kind-filter" aria-label="Filter by event">
+            <option value="">All events</option>
+          </select>
+          <label><input id="follow" type="checkbox" checked> Follow latest</label>
+        </div>
+        <div id="scroll" tabindex="0" role="region" aria-label="Trace history">
+          <table>
+            <thead>
+              <tr><th>ID</th><th>Tick</th><th>Event</th><th>Device</th><th>Message</th><th>Submission</th><th>Seq</th><th>Inbox</th><th>Epoch</th></tr>
+            </thead>
+            <tbody id="events"></tbody>
+          </table>
+          <div id="empty">
+            <svg aria-hidden="true"><use href="#timeline"/></svg>
+            <strong id="empty-title">No events yet</strong>
+            <span id="empty-help">Step through the demo to see deliveries and acknowledgments.</span>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <template id="actor">
+    <article>
+      <div class="wire" aria-hidden="true"></div>
+      <span class="link"></span>
+      <div class="card">
+        <div class="identity">
+          <span class="avatar" aria-hidden="true"></span>
+          <div><h3></h3><span class="membership"></span></div>
+          <button type="button"><svg aria-hidden="true"><use href="#pause"/></svg><span></span></button>
+        </div>
+        <dl>
+          <div><dt>Epoch</dt><dd class="applied-epoch"></dd></div>
+          <div><dt>Applied</dt><dd class="applied"></dd></div>
+          <div><dt>ACK</dt><dd class="ack"></dd></div>
+          <div><dt>Queued</dt><dd class="queued"></dd></div>
+        </dl>
+        <div class="pending" hidden></div>
+      </div>
+    </article>
+  </template>
+</body>
+</html>

@@ -1,6 +1,7 @@
 //! Loopback control API for the fixture. Only the debugger projections and
 //! fixed error codes cross this boundary, never storage or provider errors.
 
+mod assets;
 mod live;
 mod runs;
 
@@ -49,6 +50,8 @@ async fn shutdown() {
 
 fn router() -> Router {
     Router::new()
+        .route("/", get(assets::index))
+        .route("/assets/{name}", get(assets::asset))
         .route("/runs", post(create))
         .route("/runs/{run_id}", get(snapshot))
         .route("/runs/{run_id}/commands", post(command))

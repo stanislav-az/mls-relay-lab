@@ -22,7 +22,7 @@ The [durable queue guide](durable-queue.md) explains how `recipient_inbox` serve
 
 - [x] Expose run commands, snapshots and trace paging through the [loopback HTTP API](architecture.md#debugger-interface).
 - [x] Add [WebSocket notifications](architecture.md#live-updates-and-reconnects) for live updates.
-- [ ] In `visualization/src/`, render the relay projection, per-actor applied epochs and inbox positions, link state, and a scrollable event timeline. Let the user step the scenario and pause or resume a link.
+- [x] In [the browser debugger](architecture.md#run-the-browser-debugger), render the relay projection, per-actor applied epochs and inbox positions, link state, and a scrollable event timeline. Let the user step the scenario and pause or resume a link.
 - [ ] Verify that opening the debugger after a run or disconnecting during a run leads to the same trace and final actor state as watching live.
 
 ## Acceptance scenarios
@@ -41,4 +41,12 @@ The [durable queue guide](durable-queue.md) explains how `recipient_inbox` serve
 
 Create a run and add Bob. Prepare Bob's self-update and Alice's Add for Charlie from the same epoch, then step through Bob's winning Commit and Alice's stale outcome. Retry Alice's Add, restart the relay at the post-admission checkpoint, and resume it. Delay Charlie's Welcome while a message attempt arrives, then restore the link and watch Charlie join and decrypt. Finish by removing Charlie and sending once more to the remaining actors.
 
-Run `cargo fmt --check` and `cargo test` from `server/` as the implementation lands. Run `yarn install --immutable` and `yarn check` from `visualization/` when the pinned Yarn toolchain is available.
+Run `cargo fmt --check` and `cargo test` from `server/`. From `visualization/`, run `yarn install --immutable`, `yarn check` and `yarn build` with the pinned Yarn toolchain.
+
+### Browser smoke test
+
+1. [Start the debugger](architecture.md#run-the-browser-debugger) and copy the URL containing `?run=` into a second tab. Both tabs should show tick 0 and an empty timeline.
+2. Pause Bob in one tab. Both tabs should show his paused link and the new event without advancing the tick. Resume Bob and step through the demo in one tab. Check that the second tab follows.
+3. At tick 4 Bob's applied position should be ahead of his ACK. At tick 5 the duplicate should close the gap. Filter by Bob and **Duplicate**, then clear both filters.
+4. Turn off **Follow latest** in the second tab and scroll up. Step the first tab to tick 8. The second tab should keep its scroll position while the relay restart appears in the trace. Turn **Follow latest** back on to jump to the newest event.
+5. Finish at tick 14. Check that Alice and Bob are in sync at epoch 4, Charlie is removed, and the applied positions are 5, 7 and 3. Reload the second tab. Its event count and last event ID should match the first tab, **Completed** should be visible at the bottom, and only **New run** should remain enabled among the run controls.

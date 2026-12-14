@@ -1,6 +1,27 @@
 # MLS Relay Lab architecture
 
-**Status** · The Rust demo runs a scripted three-actor MLS scenario with SQLite-backed actors, atomic relay admission, durable recipient inboxes, and cumulative acknowledgments. The loopback API supports stepping, link controls, snapshots, trace paging and WebSocket notifications. The browser UI is planned.
+**Status** · The Rust demo runs a scripted three-actor MLS scenario with SQLite-backed actors, atomic relay admission, durable recipient inboxes, and cumulative acknowledgments. The framework-free TypeScript debugger uses the loopback API for stepping, link controls, snapshots, trace paging and WebSocket notifications.
+
+## Run the browser debugger
+
+From the repository root, build the browser modules using the pinned Yarn 4.19.0 toolchain, then start the server.
+
+```sh
+cd visualization
+yarn install --immutable
+yarn check
+yarn build
+cd ../server
+cargo run -- --serve
+```
+
+Open [MLS Relay Lab](http://127.0.0.1:3000/). The root page creates a demo at tick zero and puts its ID in the URL. Open the same URL in another tab to follow that run, or choose **New run** to start over. Run IDs are local to this server process.
+
+**Step** advances one tick. Compare the relay roster, epoch and sequence with each device's applied epoch and inbox positions. **ACK** is the prefix confirmed to the relay. **Queued** is the highest position assigned, including acknowledged rows. Hover over the agreement indicator to see what it compares. A manual **Pause** overrides the current scripted fault. **Resume** restores scripted behavior. Neither control advances time.
+
+Try pausing Charlie at tick 7. Step past the relay restart and watch Bob receive the greeting while Charlie's inbox grows. Resume Charlie and step again. Filter the timeline to Charlie and look for the blocked delivery at position 2 while he still needs his Welcome at position 1. Turn off **Follow latest** to inspect earlier rows as new events arrive.
+
+The [asset routes](../server/src/api/assets.rs) serve the HTML, CSS and compiled ES modules on the API's origin. After TypeScript edits, rerun `yarn build` and refresh the browser. Cargo embeds the HTML and CSS, so restart `cargo run -- --serve` after editing either file. The CLI and HTTP API remain usable without a browser build.
 
 ## Current implementation
 
@@ -33,7 +54,7 @@ The event log captures relay epochs at write time. Preparation records keep thei
 
 ## Target architecture
 
-The following sections describe the intended first release. The durable relay lets actors catch up independently after delays or a relay restart. The browser debugger will show a protocol timeline, each actor's local epoch, and delivery attempts.
+The following sections describe the first release. The durable relay lets actors catch up independently after delays or a relay restart. The [browser debugger](../visualization/src/main.ts) shows a protocol timeline, each actor's local epoch, and delivery attempts.
 
 The first release runs one group per scenario with one device per actor. It covers group creation, Add, Remove, self-update, and encrypted application messages. Membership proposals are included inline in their Commits. The topology labels Relay A, B, and C represent logical actor links to one ordering service. Matrix homeservers, Matrix room state resolution, MIMI interoperability, and coordination across relay replicas are outside this release.
 
@@ -125,7 +146,7 @@ The [WebSocket handler](../server/src/api/live.rs) subscribes before accepting t
 1. Connect the socket before fetching the snapshot and event history. Keep the highest advertised ID, including any notifications received during HTTP requests.
 2. Read pages starting at the last rendered event ID for this run, or zero on first attachment. Advance the cursor only as rows are rendered. Continue while `hasMore` is true or a higher advertised ID is outstanding.
 3. Refresh the snapshot after catching up. If its `traceCursor` is ahead, fetch again. Ignore duplicate or older hints.
-4. On disconnect, repeat with the saved cursor. The [reconnect tests](../server/src/api/tests/live.rs) cover missed events across relay restart and attachment after completion.
+4. On disconnect, repeat with the saved cursor. The [browser session](../visualization/src/synchronization.ts) retries the WebSocket with increasing delays and checks HTTP state during reconnection. A page reload rebuilds the timeline from zero. The [reconnect tests](../server/src/api/tests/live.rs) cover missed events across relay restart and attachment after completion.
 
 ## Matrix connection
 
